@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 2: paused. D1T and the expert health check are done. M2's verdict is WARN, so D1b is not started; user decision needed. GPU idle since 19:24 UTC, 2026-12-18 |
+| Current step | 2: D1b running since 19:31 UTC, 2026-12-18; M1b queued after it. Next: record the noise margin, then M4, then the expert check on M4, then DT and LT |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
-| GPU-hours used | ~17.8 at 19:25 UTC, 2026-12-18 |
+| GPU-hours used | ~17.8 when D1b started (19:31 UTC, 2026-12-18) |
 
 ## Setup
 
@@ -116,7 +116,9 @@ Known limits:
   - WARN layer 15: routed output is 0.10x the shared expert's (0.097; warning level 0.10).
 - Training-sample load CV against the last logged value: M1 0.041 vs 0.050, M2 0.050 vs 0.052. Both are close. The last five logged values range over 0.043-0.069 (M1) and 0.049-0.055 (M2).
 - Both flagged layers moved the same way from M1 to M2: layer 0 CV 0.198 to 0.298, with the same experts busiest (1) and least used (2); layer 15 routed / shared 0.17 to 0.10, and layer 14 0.36 to 0.19. These are two runs of different length with the same seed, so a trend with length is suggested, not shown.
-- Under the user's rule, any WARN stops the queue. D1b is not started.
+- Under the user's rule, any WARN stops the queue, so D1b was held.
+- Reviewed by the user: no dead or non-contributing experts. Layer 0's imbalance is expected for MoE in the first layer; no tokens are dropped. Layer 15's routed output shrinking relative to the shared expert (0.17 to 0.10 from M1 to M2; layer 14: 0.36 to 0.19) is a finding, not a fault. Recorded before Step 3 as an expectation: if this holds in M4, MoE in the last layers may help least, which bears on the last-4 and last-8 placements.
+- None of the warnings blocks the study. The user resumed the queue, and D1b started 19:31 UTC with FA3 on. The GPU was idle from 19:24 UTC.
 
 ## 2026-12-18: D1T done
 
@@ -133,6 +135,7 @@ Known limits:
 - LT uses depth 20, because the Step 0 slowdown (1.16x) is below 1.5x.
 - D1b and M1b are queued in tmux with the Appendix A commands. Each starts only if the run before it exited 0 with FA3 on, the pin check prints nothing, FA3 loads and the GPU is idle. M4 is not queued, because the margin must be recorded first.
 - The crash policy below applies.
+- Added to the plan by the user after the M1 and M2 expert check: run the same check on M4 when it finishes, before DT starts, with the same thresholds. Stop only on a FAIL; report any WARN.
 
 ## 2026-12-18: M2 done
 
