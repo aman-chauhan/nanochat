@@ -6,7 +6,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 1: M1 done, waiting for approval for D2 |
+| Current step | 1: D2 running, M2 queued after it |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
 | GPU-hours used | ~7.6 |
@@ -91,6 +91,11 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: D2 and M2 started
+
+- D2 started 09:11 UTC (7,168 steps, 3.76B tokens). M2 is queued in tmux `M2` and starts only if D2 exits with status 0; it waits on `run_records/logs/D2.status`.
+- Expected: D2 about 3.6 h, M2 about 4.3 h. Total run time about 8 h.
 
 ## 2026-12-18: M1 done
 
