@@ -6,7 +6,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 1: D1 done, waiting for approval for M1 |
+| Current step | 1: M1 running |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
 | GPU-hours used | ~3.2 |
