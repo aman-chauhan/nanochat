@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 1: D2 done, M2 running |
+| Current step | 1: M2 done. D1T (added run) running. Gate after Step 1 is open: user decision needed |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
-| GPU-hours used | ~11.3 |
+| GPU-hours used | ~15.6 (before D1T; D1T adds about 2.1) |
 
 ## Setup
 
@@ -44,7 +44,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | D1 | 3,584 | 1.77 | 0.799244 | 1.89 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. |
 | M1 | 3,584 | 2.04 | 0.784864 | 2.17 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.050 (step 3,500). FA3 on. |
 | D2 | 7,168 | 3.53 | 0.773089 | 3.72 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoints 2,000/4,000/6,000 deleted, final kept. |
-| M2 | 7,168 | | | | |
+| M2 | 7,168 | 4.07 | 0.755992 | 4.3 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.053 (step 7,100). FA3 on. Checkpoints 2,000/4,000/6,000 deleted, final kept. |
 | D1T (added after seeing M1, not in the original plan) | 4,128 | | | | |
 | D1b | 3,584 | | | | |
 | M1b | 3,584 | | | | |
@@ -57,7 +57,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | Comparison | Margin | Verdict |
 |---|---|---|
 | M1 vs D1, equal tokens | 0.0144 | Clearly better at 1x (margin is above 0.002). Only the 1x result; the decision rule uses 2x. |
-| M2 vs D2, equal tokens | | |
+| M2 vs D2, equal tokens | 0.0171 | Clearly better at 2x (margin 0.0171, above 0.002). MoE is better at both 1x and 2x. |
 | M1 vs D1T, equal time | | |
 | M1b vs D1b, equal tokens | | |
 | M4 vs DT, equal time | | |
@@ -95,6 +95,14 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: M2 done
+
+- M2: total training time 244.41 min (4.07 h), final `val_bpb` 0.755992 at step 7,168 (the run's minimum). Wall-clock about 4.3 h (12:55 to 17:13 UTC). One epoch, no resume, no crash. Peak 58729.55 MiB (57.4 GiB). FA3 on. Last expert imbalance 0.0525 (step 7,100).
+- Validation: 3.171123 (0), 0.908524 (1,000), 0.873241 (2,000), 0.847521 (3,000), 0.819404 (4,000), 0.794624 (5,000), 0.773454 (6,000), 0.757643 (7,000), 0.755992 (7,168).
+- M2 vs D2 at 2x: margin 0.773089 - 0.755992 = 0.0171, above the 0.002 threshold, so MoE is clearly better at 2x. Under the Step 1 rule, this points to Step 2. Step 2 is not approved; asking the user before continuing.
+- Speed: M2 median about 2,045 ms per step vs D2 about 1,775 ms, a slowdown of about 1.15x. Consistent with M1.
+- Checkpoints: 2,000, 4,000 and 6,000 deleted; final kept.
 
 ## 2026-12-18: D1T added
 
