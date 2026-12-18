@@ -16,9 +16,17 @@ Design choices, benchmarked in dev/moe_bench.py (d24 shapes, H100):
   Applying to the output gates linearly, like DeepSeekV3.
 - The score multiply runs in bf16. Scores are gates in (0,1); the fp32
   upcast/downcast round-trip tripled the memory traffic for no benefit.
+- Dispatch is an explicit row permutation (see Permute): its backward is the
+  inverse permutation, a plain gather, instead of autograd's accumulate-into-
+  zeros for x[index]. For top_k <= 2, values and gradients are bit-identical to
+  plain indexing, eager and compiled (tests/test_moe_permute.py on CPU;
+  scripts/moe_speed_bench.py checks it on GPU). With 3+ slots the order of
+  the per-token gradient sum can differ, so only up to rounding.
 - Combine is scatter-into-zeros + sum over K slots. This beat index_add_
   (atomics) by ~9% under torch.compile: scatter is a pure permutation (every
-  destination written once) and the K-way sum is a clean reduction.
+  destination written once) and the K-way sum is a clean reduction. It also
+  makes the gated expert output round to the compute dtype before the shared
+  expert is added, as in eager mode; a fusible gather would skip that rounding.
 - Load balancing is DeepSeekV3's auxiliary-loss-free bias nudging, batched
   across all layers into a single all_reduce with no CPU-GPU sync points.
 - Expert weights are 3D tensors (num_experts, hidden, dim). Muon's Polar
@@ -97,6 +105,22 @@ class TopKRouter(nn.Module):
         if self.training:
             self.tokens_per_expert_counter += num_tokens_per_expert
         return top_scores, selected_experts, num_tokens_per_expert
+
+
+class Permute(torch.autograd.Function):
+    """Reorder the rows of x: out = x[perm]. perm must be a permutation of all rows,
+    and inv_perm its inverse. The backward is grad[inv_perm], a plain gather, because
+    every row of x lands in exactly one row of out. Autograd's own backward for
+    x[perm] cannot assume that, so it accumulates into a zeroed buffer."""
+    @staticmethod
+    def forward(ctx, x, perm, inv_perm):
+        ctx.save_for_backward(inv_perm)
+        return x.index_select(0, perm)
+
+    @staticmethod
+    def backward(ctx, grad):
+        inv_perm, = ctx.saved_tensors
+        return grad.index_select(0, inv_perm), None, None
 
 
 def run_experts_grouped_mm(w_up, w_down, x, num_tokens_per_expert):
@@ -197,12 +221,14 @@ class MoE(nn.Module):
         # Permute: sort the T*K (token, slot) assignments by expert id so each
         # expert's tokens form one contiguous block for grouped_mm.
         # stable=True keeps original token order within each expert's block.
-        token_indices_sorted = torch.argsort(selected_experts.view(-1), stable=True)  # (T*K,)
-        scores_sorted = top_scores.view(-1)[token_indices_sorted]                     # (T*K,)
         # The flat index enumerates (token 0 slot 0), (token 0 slot 1), (token 1 slot 0), ...
-        # so integer-dividing by K recovers the original token id.
-        token_ids = token_indices_sorted // self.top_k                                # (T*K,)
-        routed_input = x_flat[token_ids]                                              # (T*K, D)
+        order = torch.argsort(selected_experts.view(-1), stable=True)                 # (T*K,)
+        inverse = torch.empty_like(order)
+        inverse[order] = torch.arange(order.numel(), device=order.device)             # (T*K,)
+        scores_sorted = Permute.apply(top_scores.view(-1), order, inverse)            # (T*K,)
+        # One row per (token, slot), in that flat order. With K=1 this is x_flat itself.
+        x_slots = x_flat if self.top_k == 1 else x_flat.unsqueeze(1).expand(-1, self.top_k, -1).reshape(-1, D)
+        routed_input = Permute.apply(x_slots, order, inverse)                         # (T*K, D)
 
         # Shared expert: launched before the routed experts since it has no
         # data dependency on the routing — the kernels can overlap on the GPU
@@ -214,10 +240,9 @@ class MoE(nn.Module):
 
         # Combine: un-permute the rows back to their original (token, slot)
         # positions in a zeros buffer, then sum the K contributions per token.
-        # (Not index_add_: every destination here is written exactly once, so this
-        # scatter + clean sum reduction beats atomics by ~9% compiled, see dev/moe_bench.py)
+        # (Not a gather: see the module docstring on rounding.)
         combined = torch.zeros(B * S * self.top_k, D, dtype=routed_output.dtype, device=routed_output.device)
-        combined[token_indices_sorted] = routed_output       # (T*K, D)
+        combined[order] = routed_output                          # (T*K, D)
         output = combined.view(B * S, self.top_k, D).sum(dim=1)  # (T, D)
 
         output = output + shared_output
