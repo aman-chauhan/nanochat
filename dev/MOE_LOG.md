@@ -7,15 +7,15 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | | |
 |---|---|
 | Current step | 0: set up |
-| Code commit | `b484558` (frozen when D1 starts) |
+| Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
-| GPU-hours used | 0 |
+| GPU-hours used | ~0.45 |
 
 ## Setup
 
 | | |
 |---|---|
-| Code | `moe3` (`3a76bb9`) + tokenizer fix (`f7e6255`, from upstream `2ce972a`) + Step 0 options (`b484558`) |
+| Code | `moe3` (`3a76bb9`) + tokenizer fix (`f7e6255`, from upstream `2ce972a`) + Step 0 options (`b484558`) + GPU profile (`e451268`) |
 | Branch | `small-scale-moe` on `aman-chauhan/nanochat` |
 | Hardware | RunPod, 1x H100 SXM |
 | Rate | $4.39 per hour |
@@ -63,10 +63,41 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 ## Open items
 
 - [x] Download 300 shards and retrain the tokenizer
-- [ ] Run `scripts/step0_check.py` and fill the Step 0 table
-- [ ] Write and run the GPU profile (measurement only)
+- [ ] Rerun `scripts/step0_check.py` with Flash Attention 3 (needs approval) and fill the Step 0 table
+- [x] Write and run the GPU profile (measurement only)
 - [ ] Re-cost Steps 1-2 from measured step times and the pod rate
 - [ ] Freeze the code commit before D1
+
+---
+
+## 2026-12-18: Step 0 checks stopped, GPU profile
+
+**First `step0_check` run is invalid.** Flash Attention 3 did not load, so it fell back to SDPA, which is much slower with sliding windows.
+
+- Cause: the pod sets `HF_HUB_ENABLE_HF_TRANSFER=1` without the `hf_transfer` package, so the kernel download failed. `nanochat/flash_attention.py` hides the error and training only prints a warning.
+- Fix: downloaded once with `HF_HUB_ENABLE_HF_TRANSFER=0`. The kernel is now cached on the network volume and loads with the default environment. No code or package change.
+- Stopped during the full MoE check, because the later checks would have used FA3 and mixed the two. Logs kept in `run_records/sdpa_fallback`.
+- SDPA timings, not used: dense 3,159 ms per step, full MoE 3,451 ms (1.09x). Last MoE imbalance 0.179 at step 200.
+- Before every run, check that the log says `Using Flash Attention 3`.
+
+**GPU profile** (`scripts/step0_profile.py`, FA3, compiled, batch 32, 2 profiled steps). GPU kernel time in ms per step:
+
+| Component | Dense | MoE | Difference |
+|---|---|---|---|
+| Attention | 496 | 488 | -8 |
+| MLP or expert matmuls | 552 | 616 (281 shared, 336 routed) | +65 |
+| Token sort and recombine | 0 | 114 | +114 |
+| `lm_head` matmuls | 133 | 132 | -1 |
+| Other (activations, norms, rotary, loss, router) | 513 | 575 | +62 |
+| Optimizer | 18 | 54 | +37 |
+| Total | 1,711 | 1,979 | +267 |
+| of which forward / backward | 560 / 1,134 | 664 / 1,261 | +104 / +127 |
+
+- Unprofiled step time, median of 20 steps: dense 1,786 ms, MoE 2,080 ms, so a slowdown of about 1.16x. Preliminary: `step0_check` gives the official number. It is below upstream's 1.3-1.6x.
+- Sorting and recombining tokens is the largest single cost (about 43% of the extra kernel time), then expert matmuls, then other.
+- "Other" holds kernels that `torch.compile` fused across components.
+
+**Tests:** the 11 new ones pass. `test_every_parameter_trains` (3 cases) fails on this pod: with the GPU visible it calls FA3 on a CPU model, and with it hidden the CPU compiler needs `setuptools`, which is not installed. All pass with the GPU hidden and `setuptools` added temporarily.
 
 ---
 
