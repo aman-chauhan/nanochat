@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 2: M1b running since 21:24 UTC, 2026-12-18. Next: record the noise margin, then M4, then the expert check on M4, then DT and LT |
+| Current step | 2: M1b done, noise and margin recorded (threshold stays 0.002). Next: M4, then the expert check on M4, then DT and LT |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
-| GPU-hours used | ~19.7 when M1b started (21:24 UTC, 2026-12-18) |
+| GPU-hours used | ~21.9 at 23:36 UTC, 2026-12-18 |
 
 ## Setup
 
@@ -47,7 +47,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | M2 | 7,168 | 4.07 | 0.755992 | 4.3 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.053 (step 7,100). FA3 on. Checkpoints 2,000/4,000/6,000 deleted, final kept. |
 | D1T (added after seeing M1, not in the original plan) | 4,128 | 2.03 | 0.793049 | 2.17 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoints 2,000/4,000 deleted, final kept. |
 | D1b | 3,584 | 1.77 | 0.798469 | 1.88 | Seed 1, data seed 1. 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoint 2,000 deleted, final kept. |
-| M1b | 3,584 | | | | |
+| M1b | 3,584 | 2.05 | 0.785239 | 2.18 | Seed 1, data seed 1. 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.062 (step 3,500). FA3 on. Checkpoint 2,000 deleted, final kept. |
 | M4 | 14,336 | | | | |
 | DT | | | | | |
 | LT | | | | | |
@@ -59,7 +59,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | M1 vs D1, equal tokens | 0.0144 | Clearly better at 1x (margin is above 0.002). Only the 1x result; the decision rule uses 2x. |
 | M2 vs D2, equal tokens | 0.0171 | Clearly better at 2x (margin 0.0171, above 0.002). MoE is better at both 1x and 2x. |
 | M1 vs D1T, equal time | 0.0082 | Clearly better at M1's training time (margin is above 0.002). Added after seeing M1. The threshold may rise after D1b and M1b. |
-| M1b vs D1b, equal tokens | | |
+| M1b vs D1b, equal tokens | 0.0132 | Clearly better at 1x. Average with M1 vs D1: 0.0138. |
 | M4 vs DT, equal time | | |
 | M4 vs LT, equal time | | |
 
@@ -95,6 +95,16 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: M1b done, noise and updated margin
+
+- M1b (seed 1, data seed 1): total training time 122.93 min (2.05 h), final `val_bpb` 0.785239 at step 3,584 (the run's minimum). Wall-clock 2.18 h (21:24 to 23:35 UTC). One epoch, no resume, no crash. Peak 58729.55 MiB (57.4 GiB). FA3 on. Last expert imbalance 0.0618 (step 3,500).
+- Noise (Section 4): the MoE-minus-dense gap was 0.01438 for M1 vs D1 and 0.01323 for M1b vs D1b, a change of 0.0012.
+- **Updated "clearly better" margin: 0.002.** The change is smaller than 0.002, so the threshold is not raised. Recorded before M4 started.
+- The average 1x margin is 0.0138, so MoE is clearly better at 1x in both pairs. Earlier verdicts (M2 vs D2 0.0171, M1 vs D1T 0.0082) stand.
+- From the seed and data order alone, dense moved by 0.0008 and MoE by 0.0004. This is one repeat at 1x; noise at 4x may differ.
+- Validation: 3.171513 (0), 0.907888 (1,000), 0.844223 (2,000), 0.800195 (3,000), 0.785239 (3,584).
+- Checkpoints: 2,000 deleted; final kept.
 
 ## 2026-12-18: D1b done, M1b started
 
