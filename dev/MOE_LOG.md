@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 2: D1T running since 17:13 UTC, 2026-12-18; D1b, then M1b, queued after it. Next: record the noise margin, then M4 |
+| Current step | 2: paused. D1T and the expert health check are done. M2's verdict is WARN, so D1b is not started; user decision needed. GPU idle since 19:24 UTC, 2026-12-18 |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
-| GPU-hours used | ~15.8 at 17:24 UTC, 2026-12-18 (15.6 finished, 0.2 so far in D1T) |
+| GPU-hours used | ~17.8 at 19:25 UTC, 2026-12-18 |
 
 ## Setup
 
@@ -45,7 +45,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | M1 | 3,584 | 2.04 | 0.784864 | 2.17 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.050 (step 3,500). FA3 on. |
 | D2 | 7,168 | 3.53 | 0.773089 | 3.72 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoints 2,000/4,000/6,000 deleted, final kept. |
 | M2 | 7,168 | 4.07 | 0.755992 | 4.3 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.053 (step 7,100). FA3 on. Checkpoints 2,000/4,000/6,000 deleted, final kept. |
-| D1T (added after seeing M1, not in the original plan) | 4,128 | | | | |
+| D1T (added after seeing M1, not in the original plan) | 4,128 | 2.03 | 0.793049 | 2.17 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoints 2,000/4,000 deleted, final kept. |
 | D1b | 3,584 | | | | |
 | M1b | 3,584 | | | | |
 | M4 | 14,336 | | | | |
@@ -58,7 +58,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 |---|---|---|
 | M1 vs D1, equal tokens | 0.0144 | Clearly better at 1x (margin is above 0.002). Only the 1x result; the decision rule uses 2x. |
 | M2 vs D2, equal tokens | 0.0171 | Clearly better at 2x (margin 0.0171, above 0.002). MoE is better at both 1x and 2x. |
-| M1 vs D1T, equal time | | |
+| M1 vs D1T, equal time | 0.0082 | Clearly better at M1's training time (margin is above 0.002). Added after seeing M1. The threshold may rise after D1b and M1b. |
 | M1b vs D1b, equal tokens | | |
 | M4 vs DT, equal time | | |
 | M4 vs LT, equal time | | |
@@ -95,6 +95,36 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: Expert health check (M1, M2)
+
+- Run before D1b at the user's request, with `run_records/expert_check/expert_check.py --tags M1 M2` on the final checkpoints. Measurement only; thresholds were fixed in the script before any result. 4,194,304 validation tokens per model.
+- **M1: PASS.** 0 FAIL, 0 WARN.
+  - Load CV, layer mean: validation 0.037, training sample 0.041. Worst layer 0.198 (layer 0).
+  - Load per expert across all layers: 0.63x to 1.36x the mean.
+  - Weakest expert contribution: 0.38x its layer's average. Routed / shared output: 0.17-0.89.
+  - Bias flips (max layer) 11.8%. Near-ties (max layer) 12.1%.
+  - Specialization (NMI above shuffled baseline): 0.452-0.757. Max expert weight cosine: 0.003.
+- **M2: WARN.** 0 FAIL, 3 WARN.
+  - Load CV, layer mean: validation 0.047, training sample 0.050. Worst layer 0.298 (layer 0).
+  - Load per expert across all layers: 0.47x to 1.58x the mean.
+  - Weakest expert contribution: 0.38x its layer's average. Routed / shared output: 0.10-0.92.
+  - Bias flips (max layer) 15.5%. Near-ties (max layer) 16.9%.
+  - Specialization (NMI above shuffled baseline): 0.469-0.737. Max expert weight cosine: 0.004.
+  - WARN layer 0: least-used expert at 0.47x the mean load (warning level 0.5).
+  - WARN layer 0: busiest expert at 1.58x the mean load (warning level 1.5).
+  - WARN layer 15: routed output is 0.10x the shared expert's (0.097; warning level 0.10).
+- Training-sample load CV against the last logged value: M1 0.041 vs 0.050, M2 0.050 vs 0.052. Both are close. The last five logged values range over 0.043-0.069 (M1) and 0.049-0.055 (M2).
+- Both flagged layers moved the same way from M1 to M2: layer 0 CV 0.198 to 0.298, with the same experts busiest (1) and least used (2); layer 15 routed / shared 0.17 to 0.10, and layer 14 0.36 to 0.19. These are two runs of different length with the same seed, so a trend with length is suggested, not shown.
+- Under the user's rule, any WARN stops the queue. D1b is not started.
+
+## 2026-12-18: D1T done
+
+- D1T: total training time 121.96 min (2.03 h), final `val_bpb` 0.793049 at step 4,128 (the run's minimum). Wall-clock 2.17 h (17:13 to 19:23 UTC). One epoch, no resume, no crash. Peak 48188.53 MiB (47.1 GiB). FA3 on.
+- Training time is 0.1% below M1's 122.14 min, inside the 5% limit.
+- M1 vs D1T at equal time: margin 0.793049 - 0.784864 = 0.0082, above 0.002, so MoE is clearly better at M1's training time. Added after seeing M1; it does not change the Step 2 plan.
+- Validation: 3.171123 (0), 0.918070 (1,000), 0.865733 (2,000), 0.823943 (3,000), 0.795080 (4,000), 0.793049 (4,128).
+- Checkpoints: 2,000 and 4,000 deleted; final kept.
 
 ## 2026-12-18: Step 2 approved
 
