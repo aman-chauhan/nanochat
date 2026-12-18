@@ -96,6 +96,12 @@ Known limits:
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
 
+## 2026-12-18: Planned after Step 2 (decided before M4)
+
+- FP8 timing check. After Step 2's runs and before the Step 2 gate decision: time about 100 steps each of dense and MoE at depth 16 with the existing `--fp8` flag. This measures speed only, with no learning comparison and no code change. It tests whether FP8 explains upstream's larger slowdown, and it feeds into the gate decision.
+- Reducing MoE overhead (Section 9 speed job). After the Step 2 gate, before Step 3. First, take a per-operation profile of all four parts, sorting and recombining, expert matmuls, other and the optimizer, with forward and backward separate. That includes how much time converting weights to bf16 takes. Then rank possible fixes by expected saving. Rules: bit-identical outputs and gradients, proven by a test against the current code; no custom kernels; any change to code that dense also runs applies to dense too, and both step times are re-measured; a new pin before any Step 3 run. The GPU budget is capped (amount to be set). Step 2's equal-time runs are repeated only if M4 did not beat DT or LT.
+- A CPU-tested prototype is being prepared on branch `moe-speed`, separate from the study branch.
+
 ## 2026-12-18: Expert health check (M1, M2)
 
 - Run before D1b at the user's request, with `run_records/expert_check/expert_check.py --tags M1 M2` on the final checkpoints. Measurement only; thresholds were fixed in the script before any result. 4,194,304 validation tokens per model.
