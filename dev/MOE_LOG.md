@@ -69,6 +69,8 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 - [x] Re-cost Steps 1-2 from measured step times and the pod rate
 - [x] User's go-ahead for Step 1
 - [x] Freeze the code commit before D1 (`e451268`)
+- [ ] Fix `test_every_parameter_trains` on GPU machines (after Step 2)
+- [ ] Exact resume: save the packing buffer in checkpoints (after the study)
 
 ---
 
@@ -91,6 +93,16 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: Policies: crashes and tests
+
+Decided before any run crashed.
+
+- Crashes. Resume is approximate upstream: the packing buffer isn't saved in checkpoints, so a resumed run sees slightly different data from its pair.
+- If a short run (D1, M1, D2, M2, D1b, M1b) crashes, restart it from step 0 and ignore its checkpoints. This keeps each equal-token pair on identical data, and costs at most about 4 GPU-hours.
+- If M4, DT or LT crashes, resume it from its last checkpoint with `--resume-from-step`. From Total training time, subtract the first resumed step's time minus the run's median step time, which removes the recompilation. Note the resume in the run's row.
+- If a comparison involving a resumed run is too close to call, run its required repeat from step 0.
+- Tests. `test_every_parameter_trains` fails on the pod for environment reasons: FA3 is selected for a model on the CPU, and compiling on the CPU needs setuptools, which isn't installed. It doesn't affect training. The test-only fix is to force SDPA in the test and run the optimizer without compiling. It waits until after Step 2, because `tests/` is under the code pin (`e451268`).
 
 ## 2026-12-18: Upstream check
 
