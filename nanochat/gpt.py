@@ -41,6 +41,12 @@ class GPTConfig:
     # Mixture of Experts (see nanochat/moe.py). num_experts=0 => dense MLP (default)
     num_experts: int = 0         # number of routed experts
     top_k: int = 2               # active routed experts per token
+    moe_last_n: int = -1         # use MoE only in the last N layers, dense MLP in the rest (-1 = all layers)
+
+    def is_moe_layer(self, layer_idx):
+        if self.num_experts == 0:
+            return False
+        return self.moe_last_n == -1 or layer_idx >= self.n_layer - self.moe_last_n
 
 
 def norm(x):
@@ -148,7 +154,7 @@ class Block(nn.Module):
         super().__init__()
         self.attn = CausalSelfAttention(config, layer_idx)
         # Keep the attribute name "mlp" in both cases so forward() and dense checkpoints are unaffected
-        self.mlp = MoE(config) if config.num_experts > 0 else MLP(config)
+        self.mlp = MoE(config) if config.is_moe_layer(layer_idx) else MLP(config)
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)

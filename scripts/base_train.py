@@ -43,6 +43,8 @@ parser = argparse.ArgumentParser(description="Pretrain base model")
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+parser.add_argument("--seed", type=int, default=42, help="random seed for weight initialization")
+parser.add_argument("--data-seed", type=int, default=-1, help="shuffle the order of the training shards with this seed (-1 = default order). The validation shard never changes")
 # FP8 training
 parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU and torchao)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
@@ -55,6 +57,7 @@ parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding 
 # Mixture of Experts (see nanochat/moe.py)
 parser.add_argument("--num-experts", type=int, default=0, help="MoE: number of routed experts (0 = dense MLP)")
 parser.add_argument("--top-k", type=int, default=2, help="MoE: active routed experts per token")
+parser.add_argument("--moe-last-n", type=int, default=-1, help="MoE: use MoE only in the last N layers, dense MLP in the rest (-1 = all layers)")
 parser.add_argument("--moe-balance-coeff", type=float, default=1e-3, help="MoE: expert bias update speed for aux-loss-free balancing (DeepSeekV3's gamma). At 1e-3 the d16 sweep showed imbalance growing with num_experts (CV 0.16/0.40/1.27 at e8/e16/e32)")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
@@ -83,12 +86,15 @@ parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
+assert args.moe_last_n == -1 or 1 <= args.moe_last_n <= args.depth, f"--moe-last-n must be -1 or between 1 and --depth ({args.depth})"
+assert args.moe_last_n == -1 or args.num_experts > 0, "--moe-last-n needs --num-experts > 0"
+assert args.data_seed >= -1, "--data-seed must be -1 (default order) or >= 0"
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
 
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
-ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type, seed=args.seed)
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
@@ -142,7 +148,7 @@ def build_model_meta(depth):
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
-        num_experts=args.num_experts, top_k=args.top_k,
+        num_experts=args.num_experts, top_k=args.top_k, moe_last_n=args.moe_last_n,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -164,6 +170,9 @@ resuming = args.resume_from_step != -1
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+    # The saved data position is an index into the shard order, so the order has to match
+    saved_data_seed = meta_data["user_config"].get("data_seed", -1)
+    assert saved_data_seed == args.data_seed, f"checkpoint used --data-seed={saved_data_seed}, got {args.data_seed}"
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
 
@@ -252,6 +261,9 @@ orig_model = model # original, uncompiled model, for saving raw model state_dict
 # MoE routing does arithmetic on tensor-valued counts (histc -> cumsum offsets); this dynamo
 # flag lets torch.compile trace through it without graph breaks (harmless for dense models)
 torch._dynamo.config.capture_scalar_outputs = True
+# The Muon step compiles once per distinct matrix shape. Partial MoE (--moe-last-n) has 8 shapes, exactly
+# PyTorch's default limit, and exceeding it is an error. Leave some headroom.
+torch._dynamo.config.recompile_limit = 16
 model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
 
 # -----------------------------------------------------------------------------
@@ -340,7 +352,7 @@ if scaler is not None:
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
+train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, data_seed=args.data_seed)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
 x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
 
@@ -594,6 +606,8 @@ while True:
             "train/epoch": epoch,
         }
         log_data.update(moe_stats)
+        if moe_stats: # also show on the console, so short checks do not depend on wandb
+            print0(f"step {step:05d} | moe load imbalance: {moe_stats['moe/load_imbalance']:.4f}")
         wandb_run.log(log_data)
 
     # state update
