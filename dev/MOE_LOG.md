@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 1: D1 running |
+| Current step | 1: D1 done, waiting for approval for M1 |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
-| GPU-hours used | ~1.3 |
+| GPU-hours used | ~3.2 |
 
 ## Setup
 
@@ -41,7 +41,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | Run | Steps | Training time (h) | Final `val_bpb` | GPU-hours | Notes |
 |---|---|---|---|---|---|
-| D1 | 3,584 | | | | |
+| D1 | 3,584 | 1.77 | 0.799244 | 1.89 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. |
 | M1 | 3,584 | | | | |
 | D2 | 7,168 | | | | |
 | M2 | 7,168 | | | | |
@@ -71,6 +71,11 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 - [x] Freeze the code commit before D1 (`e451268`)
 
 ---
+
+## 2026-12-18: D1 done
+
+- D1: total training time 105.99 min (1.77 h), final `val_bpb` 0.799244 at step 3,584 (the run's minimum). Wall-clock about 1.9 h including validation and saving. One epoch. Checkpoints: step 2,000 deleted, final kept.
+- Validation trace: 3.171123 (step 0), 0.917299 (1,000), 0.857093 (2,000), 0.814522 (3,000), 0.799244 (3,584).
 
 ## 2026-12-18: Step 1 started
 
