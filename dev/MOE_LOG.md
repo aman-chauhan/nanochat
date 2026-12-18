@@ -94,9 +94,9 @@ Known limits:
 
 ## 2026-12-18: Upstream check
 
-- master (92d63d4, unchanged since 2026-07-03) is 58 commits past moe3's branch point 4e014d3. None changes the architecture, hyperparameters, schedule or data pipeline.
-- Training-related upstream commits: a9d0a86 (optimizer classes merged; same math on one GPU), e02b339 (AdamW math in fp32 for bf16 embeddings; affects dense and MoE alike) and 92d63d4 (FLOP estimate; reporting only).
-- Our only needed fix is 2ce972a (token_bytes from raw token bytes). It is not cherry-picked onto small-scale-moe. This branch already has the same tokenizer method (`decode_single_token_bytes`), and the tokenizer was trained before this check, so no run is affected. Picking up 2ce972a's tok_train.py change would change code after pin e451268, so it was not applied.
+- master (`92d63d4`, unchanged since 2026-07-03) is 58 commits past moe3's branch point `4e014d3`. None changes the architecture, hyperparameters, schedule or data pipeline.
+- Training-related upstream commits: `a9d0a86` (optimizer classes merged; same math on one GPU), `e02b339` (AdamW math in fp32 for bf16 embeddings; affects dense and MoE alike) and `92d63d4` (FLOP estimate; reporting only).
+- Our only needed fix, `2ce972a` (token_bytes from raw token bytes), is on this branch as the cherry-pick `f7e6255`.
 - CPU test (reported, not re-run in this checkout): 30 steps of a depth-4 dense model gave identical weights in fp32 and losses within 1e-3 in bf16.
 - No rebase.
 
