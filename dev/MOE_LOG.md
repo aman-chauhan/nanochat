@@ -45,6 +45,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | M1 | 3,584 | 2.04 | 0.784864 | 2.17 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.050 (step 3,500). FA3 on. |
 | D2 | 7,168 | 3.53 | 0.773089 | 3.72 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoints 2,000/4,000/6,000 deleted, final kept. |
 | M2 | 7,168 | | | | |
+| D1T (added after seeing M1, not in the original plan) | 4,128 | | | | |
 | D1b | 3,584 | | | | |
 | M1b | 3,584 | | | | |
 | M4 | 14,336 | | | | |
@@ -57,6 +58,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 |---|---|---|
 | M1 vs D1, equal tokens | 0.0144 | Clearly better at 1x (margin is above 0.002). Only the 1x result; the decision rule uses 2x. |
 | M2 vs D2, equal tokens | | |
+| M1 vs D1T, equal time | | |
 | M1b vs D1b, equal tokens | | |
 | M4 vs DT, equal time | | |
 | M4 vs LT, equal time | | |
@@ -93,6 +95,13 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: D1T added
+
+- D1T was added after seeing M1, not in the original plan. It is dense, depth 16, given M1's training time: steps 4,128 = M1 total training time (122.14 min) / (D1 total training time 105.99 min / 3,573 steps) + 11. The formula gives 4,129 with rounding; 4,128 is the approved number.
+- Command: `python -m scripts.base_train $D16 --num-iterations=4128 --run=D1T --model-tag=D1T`. Margin rule 0.002 and the short-run crash policy apply.
+- Comparison: M1 vs D1T at equal time (D1T val_bpb minus M1 val_bpb).
+- Queued in tmux `D1T` to start after M2 exits 0. It checks the pin and that the GPU is idle first, and it waits on `run_records/logs/M2.status`.
 
 ## 2026-12-18: Policies: crashes and tests
 
