@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 1: M1 running |
+| Current step | 1: M1 done, waiting for approval for D2 |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
-| GPU-hours used | ~3.2 |
+| GPU-hours used | ~7.6 |
 
 ## Setup
 
@@ -42,7 +42,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | Run | Steps | Training time (h) | Final `val_bpb` | GPU-hours | Notes |
 |---|---|---|---|---|---|
 | D1 | 3,584 | 1.77 | 0.799244 | 1.89 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. |
-| M1 | 3,584 | | | | |
+| M1 | 3,584 | 2.04 | 0.784864 | 2.17 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.050 (step 3,500). FA3 on. |
 | D2 | 7,168 | | | | |
 | M2 | 7,168 | | | | |
 | D1b | 3,584 | | | | |
@@ -55,7 +55,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | Comparison | Margin | Verdict |
 |---|---|---|
-| M1 vs D1, equal tokens | | |
+| M1 vs D1, equal tokens | 0.0144 | Clearly better at 1x (margin is above 0.002). Only the 1x result; the decision rule uses 2x. |
 | M2 vs D2, equal tokens | | |
 | M1b vs D1b, equal tokens | | |
 | M4 vs DT, equal time | | |
@@ -91,6 +91,14 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: M1 done
+
+- M1: total training time 122.14 min (2.04 h), final `val_bpb` 0.784864 at step 3,584 (the run's minimum). Wall-clock about 2.17 h. One epoch. Last expert imbalance 0.0504 (step 3,500).
+- M1 vs D1 at 1x: margin 0.799244 - 0.784864 = 0.0144, clearly above 0.002 (about 7x the threshold). Under the rule, MoE is clearly better at 1x, but Step 1's action depends on 2x (M2 vs D2).
+- Validation: M1 0.906869 (1,000), 0.843749 (2,000), 0.799910 (3,000), 0.784864 (3,584). D1 at the same steps: 0.917299, 0.857093, 0.814522, 0.799244.
+- Speed: M1 median 2,046 ms per step vs D1 1,780 ms, a slowdown of 1.15x. Consistent with Step 0.
+- Checkpoints: step 2,000 deleted, final kept.
 
 ## 2026-12-18: D1 done
 
