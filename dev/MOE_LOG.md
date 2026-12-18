@@ -6,7 +6,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 0: set up |
+| Current step | 1: D1 running |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
 | GPU-hours used | ~1.3 |
@@ -67,10 +67,16 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 - [x] Rerun `scripts/step0_check.py` with Flash Attention 3 and fill the Step 0 table
 - [x] Write and run the GPU profile (measurement only)
 - [x] Re-cost Steps 1-2 from measured step times and the pod rate
-- [ ] User's go-ahead for Step 1
-- [ ] Freeze the code commit before D1
+- [x] User's go-ahead for Step 1
+- [x] Freeze the code commit before D1 (`e451268`)
 
 ---
+
+## 2026-12-18: Step 1 started
+
+- Code frozen at `e451268`. Later commits change only `dev/MOE_LOG.md`.
+- Runs use the Appendix A commands exactly. `WANDB_MODE=disabled` is set in the environment of each run, as in the pre-D1 test.
+- Order: D1, M1, D2, M2, one at a time. Each one's FA3 line is checked before the next starts. Review after M2.
 
 ## 2026-12-18: Pre-D1 test and re-cost
 
