@@ -9,7 +9,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | Current step | 0: set up |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
-| GPU-hours used | ~0.45 |
+| GPU-hours used | ~1.1 |
 
 ## Setup
 
@@ -30,11 +30,11 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | Model | ms per step | Slowdown | Peak memory (GiB) | Expert imbalance |
 |---|---|---|---|---|
-| Dense, depth 16 | | 1.00 | | n/a |
-| MoE, all 16 layers | | | | |
-| MoE, last 4 layers | | | | |
-| MoE, last 8 layers | | | | |
-| Larger dense, depth __ | | n/a | | n/a |
+| Dense, depth 16 | 1798 | 1.00 | 47.1 | n/a |
+| MoE, all 16 layers | 2080 | 1.16 | 57.4 | 0.058 |
+| MoE, last 4 layers | 1873 | 1.04 | 49.7 | 0.192 |
+| MoE, last 8 layers | 1950 | 1.08 | 52.3 | 0.218 |
+| Larger dense, depth 20 | 6501 | n/a | 40.7 | n/a |
 
 **Training runs**
 
@@ -63,12 +63,20 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 ## Open items
 
 - [x] Download 300 shards and retrain the tokenizer
-- [ ] Rerun `scripts/step0_check.py` with Flash Attention 3 (needs approval) and fill the Step 0 table
+- [x] Rerun `scripts/step0_check.py` with Flash Attention 3 and fill the Step 0 table
 - [x] Write and run the GPU profile (measurement only)
 - [ ] Re-cost Steps 1-2 from measured step times and the pod rate
 - [ ] Freeze the code commit before D1
 
 ---
+
+## 2026-12-18: Step 0 check results (FA3 confirmed in all five logs)
+
+Median ms per step after step 10, peak memory in GiB (from MiB / 1024), last expert imbalance. Depth 20 for the larger dense model, because the MoE slowdown is below 1.5x. Single run each. No OOM.
+
+- MoE slowdown is 1.16x (all 16 layers), 1.04x (last 4), 1.08x (last 8). Below upstream's 1.3-1.6x, so the proposal's Step 1-2 budget (based on 1.3-1.6x) is conservative. To re-cost from measured times.
+- Imbalance readings are at different steps (300 for full MoE, 100 for the partial runs), so they are not directly comparable.
+- Gate after Step 0: waiting for the user's decision before Step 1.
 
 ## 2026-12-18: Step 0 checks stopped, GPU profile
 
