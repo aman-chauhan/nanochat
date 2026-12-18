@@ -25,6 +25,7 @@ from nanochat.moe import MoE, update_expert_biases, compute_moe_stats
 
 # Our custom Flash Attention module that automatically uses FA3 on Hopper+ and SDPA fallback elsewhere
 from nanochat.flash_attention import flash_attn
+from nanochat.weight_cache import cast
 
 @dataclass
 class GPTConfig:
@@ -55,9 +56,12 @@ def norm(x):
 class Linear(nn.Linear):
     """nn.Linear that casts weights to match input dtype in forward.
     Replaces autocast: master weights stay fp32 for optimizer precision,
-    but matmuls run in the activation dtype (typically bf16 from embeddings)."""
+    but matmuls run in the activation dtype (typically bf16 from embeddings).
+    The cast comes from nanochat/weight_cache.py's once-per-step cache when that is on."""
+    CACHED_WEIGHTS = ("weight",)
+
     def forward(self, x):
-        return F.linear(x, self.weight.to(dtype=x.dtype))
+        return F.linear(x, cast(self, "weight", x.dtype))
 
 
 def has_ve(layer_idx, n_layer):

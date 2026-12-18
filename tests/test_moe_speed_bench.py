@@ -29,3 +29,16 @@ def test_smoke_verify_and_layer_timing():
     assert v["layer_eager_fused_identical"] # eager rounds every op, so fused matches there too
     ms = b.time_layer(sh, iters=2)
     assert set(ms) == set(b.VARIANTS) and all(x > 0 for x in ms.values())
+
+
+@pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
+def test_smoke_weight_cache_layers(tmp_path):
+    # bf16 compute, in a subprocess: the CPU default (fp32) would leave nothing to cache
+    import json, os, subprocess, sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    subprocess.run([sys.executable, "-m", "scripts.moe_speed_bench", "--smoke", "--part=weight-cache", f"--out-dir={tmp_path}"],
+                   cwd=root, env=dict(os.environ, NANOCHAT_DTYPE="bfloat16"), check=True, capture_output=True)
+    v = json.loads((tmp_path / "report_weight_cache.json").read_text())["verify"]
+    for name in ("moe_bf16", "moe_fp8_shared", "linear_fp8"):
+        assert v[f"cache_layer_{name}_identical"], name
+        assert v[f"cache_layer_{name}_tensors"] > 0, name

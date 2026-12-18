@@ -53,12 +53,16 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from nanochat.weight_cache import cast
+
 
 class Linear(nn.Linear):
     """Same as gpt.py's Linear (duplicated here to avoid a circular import):
     master weights stay fp32, cast to the activation dtype in forward."""
+    CACHED_WEIGHTS = ("weight",)
+
     def forward(self, x):
-        return F.linear(x, self.weight.to(dtype=x.dtype))
+        return F.linear(x, cast(self, "weight", x.dtype))
 
 
 class TopKRouter(nn.Module):
@@ -166,6 +170,9 @@ def run_experts_for_loop(w_up, w_down, x, num_tokens_per_expert):
 
 class ExpertGroup(nn.Module):
     """N independent expert MLPs stored as stacked 3D weight tensors."""
+    CACHED_WEIGHTS = ("w_up", "w_down")
+    CAST_TO_BF16_ON_CUDA = True # grouped_mm is bf16-only
+
     def __init__(self, dim, expert_hidden_dim, num_experts):
         super().__init__()
         self.num_experts = num_experts
@@ -173,9 +180,13 @@ class ExpertGroup(nn.Module):
         self.w_down = nn.Parameter(torch.empty(num_experts, dim, expert_hidden_dim))
 
     def forward(self, x, num_tokens_per_expert):
+        # The casts here are the ones the run_experts_* functions would make (theirs become no-ops),
+        # hoisted so nanochat/weight_cache.py can serve them once per step when its cache is on.
         if x.is_cuda:
-            return run_experts_grouped_mm(self.w_up, self.w_down, x, num_tokens_per_expert)
-        return run_experts_for_loop(self.w_up, self.w_down, x, num_tokens_per_expert)
+            w_up, w_down = cast(self, "w_up", torch.bfloat16), cast(self, "w_down", torch.bfloat16)
+            return run_experts_grouped_mm(w_up, w_down, x, num_tokens_per_expert)
+        w_up, w_down = cast(self, "w_up", x.dtype), cast(self, "w_down", x.dtype)
+        return run_experts_for_loop(w_up, w_down, x, num_tokens_per_expert)
 
 
 class SharedExpert(nn.Module):

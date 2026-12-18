@@ -48,6 +48,7 @@ parser.add_argument("--data-seed", type=int, default=-1, help="shuffle the order
 # FP8 training
 parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU and torchao)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
+parser.add_argument("--cache-weights", type=str, default="off", choices=["off", "eager", "compiled"], help="convert weights (bf16 casts, FP8 quantization) once per optimizer step instead of every micro-step. Bit-identical; eager or compiled is how the refresh runs. See nanochat/weight_cache.py")
 # Model architecture
 parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
 parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
@@ -255,6 +256,13 @@ def disable_fp8(model):
             setattr(parent, attr_name, fp8_module)
 
 # -----------------------------------------------------------------------------
+# Once-per-step weight conversions (after FP8 conversion, so the FP8 weights are cached as FP8)
+if args.cache_weights != "off":
+    from nanochat import weight_cache
+    num_cached, cache_bytes = weight_cache.enable(model, compile_refresh=args.cache_weights == "compiled")
+    print0(f"Weight cache ({args.cache_weights} refresh): {num_cached} weights, {cache_bytes / 2**30:.2f} GiB")
+
+# -----------------------------------------------------------------------------
 # Compile the model
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
@@ -342,6 +350,8 @@ optimizer = model.setup_optimizer(
 if resuming:
     optimizer.load_state_dict(optimizer_data)
     del optimizer_data
+if args.cache_weights != "off":
+    weight_cache.refresh_after_each_step(optimizer, orig_model)
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
@@ -443,6 +453,9 @@ while True:
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+        if args.cache_weights != "off":
+            stale = weight_cache.check_fresh(orig_model)
+            assert not stale, f"weight cache is stale at step {step}: {stale[:5]}"
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
