@@ -17,8 +17,8 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 |---|---|
 | Code | `moe3` (`3a76bb9`) + tokenizer fix (`f7e6255`, from upstream `2ce972a`) + Step 0 options (`b484558`) |
 | Branch | `small-scale-moe` on `aman-chauhan/nanochat` |
-| Hardware | RunPod, 1x H100 _(type from `run_records/environment.json`)_ |
-| Rate | _$ per hour_ |
+| Hardware | RunPod, 1x H100 SXM |
+| Rate | $4.39 per hour |
 | Image | PyTorch 2.9.1, CUDA 12.8.1, Ubuntu 24.04 |
 | Python | `uv sync --extra gpu`: torch 2.9.1+cu128 |
 | Storage | Network volume at `/workspace` (~350 GB): home directory, repo, data and checkpoints |
