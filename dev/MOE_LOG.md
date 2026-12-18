@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 2: M1b done, noise and margin recorded (threshold stays 0.002). Next: M4, then the expert check on M4, then DT and LT |
+| Current step | 2: M4 running since 23:36 UTC, 2026-12-18. Next: the expert check on M4, then the `DT_STEPS` and `LT_STEPS` calculation, then DT and LT |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
-| GPU-hours used | ~21.9 at 23:36 UTC, 2026-12-18 |
+| GPU-hours used | ~21.9 when M4 started (23:36 UTC, 2026-12-18) |
 
 ## Setup
 
@@ -95,6 +95,10 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: M4 started
+
+- M4 started 23:36 UTC (14,336 steps, 7.5B tokens), after the updated margin was recorded and pushed. Pin clean, GPU idle, FA3 on.
 
 ## 2026-12-18: M1b done, noise and updated margin
 
