@@ -72,6 +72,26 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 ---
 
+## 2026-12-18: Validity audit before M1
+
+No bug found that invalidates D1 or blocks M1. No code change. Scripts and output in `run_records/audit`.
+
+Checked and clean:
+
+- Split: the validation shard is never trained on, by the models or the tokenizer. `token_bytes` is correct for all 32,768 tokens.
+- Validation set: the same rows for every run, including LT at batch 16 (compared the first 640 rows), with no wrap-around.
+- Data loader: GPU copies are synchronous, so reused buffers cannot be overwritten early.
+- GPU expert path: matches a per-token reference exactly in the forward pass, with balanced and skewed routing. Compiled gradients differ by at most 0.2% (bf16 rounding).
+- Causality: changing later tokens leaves earlier logits unchanged, for D1's checkpoint and a random-weight MoE.
+- D1 step time is steady: 1,780 ms mean, no step above 1,900 ms.
+
+Known limits:
+
+- **Duplicate documents.** Share of validation characters in documents that also appear whole in training: 0.05% at 1x, 0.09% at 2x, 0.16% at 4x, 0.18% for DT. Small, but it grows with run length. If M4 vs DT or LT is close, rescore without those documents.
+- **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
+- **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
+- **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
 ## 2026-12-18: D1 done
 
 - D1: total training time 105.99 min (1.77 h), final `val_bpb` 0.799244 at step 3,584 (the run's minimum). Wall-clock about 1.9 h including validation and saving. One epoch. Checkpoints: step 2,000 deleted, final kept.
@@ -103,7 +123,7 @@ Re-cost at $4.39 per hour, from measured step times plus 3-4% for validation:
 | Step 2, including the repeat pair | ~30 | ~$131 |
 | Steps 0-2, including `CORE` | ~45 | ~$197 |
 
-At a 1.16x slowdown DT is about 16,600 steps (4.6x), shorter than the proposal's 18,600-22,900. Data: about 16B tokens estimated from 5 shards, enough for every run.
+At a 1.16x slowdown DT is about 16,600 steps (4.6x), shorter than the proposal's 18,600-22,900. Data: about 13.6B usable tokens after cropping (D1 used 1.88B in 41-42 shards), enough for every run.
 
 ---
 
