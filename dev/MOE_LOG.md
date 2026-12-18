@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 1: D2 running, M2 queued after it |
+| Current step | 1: D2 done, M2 running |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
-| GPU-hours used | ~7.6 |
+| GPU-hours used | ~11.3 |
 
 ## Setup
 
@@ -43,7 +43,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 |---|---|---|---|---|---|
 | D1 | 3,584 | 1.77 | 0.799244 | 1.89 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. |
 | M1 | 3,584 | 2.04 | 0.784864 | 2.17 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.050 (step 3,500). FA3 on. |
-| D2 | 7,168 | | | | |
+| D2 | 7,168 | 3.53 | 0.773089 | 3.72 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoints 2,000/4,000/6,000 deleted, final kept. |
 | M2 | 7,168 | | | | |
 | D1b | 3,584 | | | | |
 | M1b | 3,584 | | | | |
@@ -91,6 +91,13 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: D2 done
+
+- D2: total training time 211.53 min (3.53 h), final `val_bpb` 0.773089 at step 7,168 (the run's minimum). Wall-clock about 3.72 h (09:11 to 12:54 UTC). One epoch, no resume, no crash. Peak 48188.53 MiB (47.1 GiB). FA3 on.
+- Validation: 3.171123 (0), 0.918890 (1,000), 0.886401 (2,000), 0.861768 (3,000), 0.835090 (4,000), 0.811819 (5,000), 0.791032 (6,000), 0.774852 (7,000), 0.773089 (7,168).
+- Checkpoints: 2,000, 4,000 and 6,000 deleted; final kept.
+- M2 started 12:55 UTC from the queued wait; log shows step-1 FA3 and training underway.
 
 ## 2026-12-18: D2 and M2 started
 
