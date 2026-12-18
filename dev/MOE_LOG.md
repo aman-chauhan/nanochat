@@ -1,0 +1,116 @@
+# MoE Study Log
+
+Working log for a study of when a Mixture of Experts model pays off in wall-clock training time at small scale: depth 16 on one H100, built on upstream's `moe3` branch. Newest entries first.
+
+## Status
+
+| | |
+|---|---|
+| Current step | 0: set up |
+| Code commit | `b484558` (frozen when D1 starts) |
+| Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
+| GPU-hours used | 0 |
+
+## Setup
+
+| | |
+|---|---|
+| Code | `moe3` (`3a76bb9`) + tokenizer fix (`f7e6255`, from upstream `2ce972a`) + Step 0 options (`b484558`) |
+| Branch | `small-scale-moe` on `aman-chauhan/nanochat` |
+| Hardware | RunPod, 1x H100 _(type from `run_records/environment.json`)_ |
+| Rate | _$ per hour_ |
+| Image | PyTorch 2.9.1, CUDA 12.8.1, Ubuntu 24.04 |
+| Python | `uv sync --extra gpu`: torch 2.9.1+cu128 |
+| Storage | Network volume at `/workspace` (~350 GB): home directory, repo, data and checkpoints |
+| Data | 300 ClimbMix shards, all downloaded before any training |
+
+## Results
+
+**Step 0: GPU checks**
+
+| Model | ms per step | Slowdown | Peak memory (GiB) | Expert imbalance |
+|---|---|---|---|---|
+| Dense, depth 16 | | 1.00 | | n/a |
+| MoE, all 16 layers | | | | |
+| MoE, last 4 layers | | | | |
+| MoE, last 8 layers | | | | |
+| Larger dense, depth __ | | n/a | | n/a |
+
+**Training runs**
+
+| Run | Steps | Training time (h) | Final `val_bpb` | GPU-hours | Notes |
+|---|---|---|---|---|---|
+| D1 | 3,584 | | | | |
+| M1 | 3,584 | | | | |
+| D2 | 7,168 | | | | |
+| M2 | 7,168 | | | | |
+| D1b | 3,584 | | | | |
+| M1b | 3,584 | | | | |
+| M4 | 14,336 | | | | |
+| DT | | | | | |
+| LT | | | | | |
+
+**Comparisons** (margin = dense `val_bpb` - MoE `val_bpb`, so positive means MoE is better; "clearly better" needs at least 0.002, or more if the repeat pair raises it)
+
+| Comparison | Margin | Verdict |
+|---|---|---|
+| M1 vs D1, equal tokens | | |
+| M2 vs D2, equal tokens | | |
+| M1b vs D1b, equal tokens | | |
+| M4 vs DT, equal time | | |
+| M4 vs LT, equal time | | |
+
+## Open items
+
+- [ ] Download 300 shards and retrain the tokenizer
+- [ ] Run `scripts/step0_check.py` and fill the Step 0 table
+- [ ] Write and run the GPU profile (measurement only)
+- [ ] Re-cost Steps 1-2 from measured step times and the pod rate
+- [ ] Freeze the code commit before D1
+
+---
+
+## 2026-12-17: Infrastructure
+
+- Study branch `small-scale-moe` on the fork, with the Step 0 patch as `b484558`.
+- RunPod pod with one H100 and a network volume at `/workspace`. `HOME` points to `/workspace/home`, so tools, logins, the Python environment, data and checkpoints survive pod deletion; only the container disk is lost.
+- OpenSSH ignores `HOME` and reads `/root/.ssh`, so git pushes use a repo-scoped deploy key through `core.sshCommand` in the global git config.
+
+---
+
+## 2026-12-16: Step 0 code, tested on CPU
+
+Added to `moe3` plus the tokenizer fix:
+
+- `--seed`: weight initialization seed (default 42, as before).
+- `--data-seed`: shuffles the training shards only. The validation shard is the last file and never moves. Resuming with a different data seed is rejected, because the saved data position indexes the shuffled list.
+- `--moe-last-n`: MoE only in the last N layers (default -1, all layers).
+- MoE load imbalance printed to the console every 100 steps, not only to Weights & Biases.
+- `scripts/step0_check.py`: records the environment, runs the short checks and prints a summary. Picks depth 20 or 22 for the larger dense model from the measured slowdown.
+- `tests/test_step0.py`: 16 tests. Full suite: 29 passed, 10 skipped (need Flash Attention 3 on a GPU).
+
+CPU results (tiny models, synthetic text; nothing here says anything about quality or GPU speed):
+
+- Default options match the original code exactly: dense with compilation off, MoE with compilation on.
+- Compiled dense runs on CPU differ slightly from run to run in the original code too (`val_bpb` within about 1e-6). The GPU noise floor still has to be measured.
+- Partial MoE keeps compute per token within 0.1% of dense, and every parameter trains.
+- Resume works with shuffled data and partial MoE. Partial-MoE checkpoints load, evaluate and generate.
+
+Findings:
+
+- **Compile limit.** The Muon step compiles once per matrix shape. Partial MoE has 8 shapes, exactly PyTorch's default limit, and lowering the limit to 7 reproduced the crash. The patch raises it to 16.
+- **Balance needs more than 100 steps.** It is read every 100 steps, so a 100-step check reports only step 0. The MoE check runs 301 steps.
+- **Weight decay ignores run length.** It is set from model size only. By the repository's own scaling logic, M4 gets about 2.7x too much, DT about 3.5-4.3x, and LT about the right amount. Kept as is and disclosed; revisit if M4 vs DT or M4 vs LT is close.
+- **Upstream figures are unconfirmed.** The 1.1x compute-efficiency gain and 1.3-1.6x slowdown come only from the `moe3` commit message. D1 and M1 are the first attempt to reproduce them.
+
+---
+
+## 2026-12-16: Design
+
+Question: at what training length, if any, does MoE's learning gain (G, dense tokens needed to match MoE's `val_bpb`) exceed its slowdown (S, step-time ratio)? Compute per token is matched (1.585 vs 1.586 GFLOPs), so MoE wins on time exactly when G > S.
+
+- **Equal time, not equal tokens, decides.** If MoE wins at 4x, its gain lies beyond a 4x dense run and could only be extrapolated. A dense model given M4's training time (DT, about 5-6.5x) tests G > S directly.
+- **A larger dense model given the same time (LT)** checks that MoE is a good use of the time, not just better than an over-trained depth-16 model.
+- **Margins:** "clearly better" is at least 0.002 `val_bpb`, raised if the repeat pair shows more noise. Closer results are repeated once, then called a tie.
+- **No tuning in Steps 0-2,** and none of MoE alone. All rules were fixed before any GPU run.
+- Prior work: Krajewski et al. (2024) found MoE needs longer training to compete, but measured compute, mostly at 16-66B tokens with 64x expansion. This study measures wall-clock time at 2-12B tokens.
