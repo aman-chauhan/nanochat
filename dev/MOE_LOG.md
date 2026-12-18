@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 1: M2 done. D1T (added run) running. Gate after Step 1 is open: user decision needed |
+| Current step | 1: D1, M1, D2, M2 done; D1T running since 17:13 UTC, 2026-12-18. Then the Step 1 gate. Step 2 not approved |
 | Code commit | `e451268` (frozen when D1 starts) |
-| Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
-| GPU-hours used | ~15.6 (before D1T; D1T adds about 2.1) |
+| Approved | Steps 0-1 plus D1T, cap $95 |
+| GPU-hours used | ~15.7 at 17:18 UTC, 2026-12-18 (15.6 finished, 0.1 so far in D1T) |
 
 ## Setup
 
