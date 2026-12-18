@@ -9,7 +9,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | Current step | 0: set up |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-1, cap $80 ($100 if the repeat pair runs in Step 1) |
-| GPU-hours used | ~1.1 |
+| GPU-hours used | ~1.3 |
 
 ## Setup
 
@@ -23,6 +23,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | Python | `uv sync --extra gpu`: torch 2.9.1+cu128 |
 | Storage | Network volume at `/workspace` (~350 GB): home directory, repo, data and checkpoints |
 | Data | 300 ClimbMix shards, all downloaded before any training |
+| Weights & Biases | Not used: set `WANDB_MODE=disabled` before every training command |
 
 ## Results
 
@@ -65,8 +66,33 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 - [x] Download 300 shards and retrain the tokenizer
 - [x] Rerun `scripts/step0_check.py` with Flash Attention 3 and fill the Step 0 table
 - [x] Write and run the GPU profile (measurement only)
-- [ ] Re-cost Steps 1-2 from measured step times and the pod rate
+- [x] Re-cost Steps 1-2 from measured step times and the pod rate
+- [ ] User's go-ahead for Step 1
 - [ ] Freeze the code commit before D1
+
+---
+
+## 2026-12-18: Pre-D1 test and re-cost
+
+Short full-MoE run with the Step 1 settings, 40 steps, approved by the user. Covers paths `step0_check` skips. No code change needed.
+
+- Validation, mid-run checkpoint, resume and `CORE` scoring all run on the GPU. `CORE` used 20 examples per task; its data is now downloaded.
+- Resume restores the model exactly: `val_bpb` at step 20 is 1.869946 before and after. Step time is unchanged.
+- Resume does not repeat the data exactly. It skips to the next row group, so later batches differ: `val_bpb` at step 40 was 1.716892 uninterrupted and 1.715952 resumed. Disclose any resumed run, since its pair no longer sees identical data.
+- The first step after a resume includes compilation (~20 s instead of ~2 s) and counts in `Total training time`. Subtract the excess from any resumed run.
+- Each validation takes roughly 75-80 s for MoE, about 4% extra at every 1,000 steps.
+- Test checkpoints deleted.
+
+Re-cost at $4.39 per hour, from measured step times plus 3-4% for validation:
+
+| | GPU-hours | Cost |
+|---|---|---|
+| Step 1 | ~12 | ~$53 |
+| Repeat pair | ~4 | ~$17 |
+| Step 2, including the repeat pair | ~30 | ~$131 |
+| Steps 0-2, including `CORE` | ~45 | ~$197 |
+
+At a 1.16x slowdown DT is about 16,600 steps (4.6x), shorter than the proposal's 18,600-22,900. Data: about 16B tokens estimated from 5 shards, enough for every run.
 
 ---
 
@@ -75,7 +101,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 Median ms per step after step 10, peak memory in GiB (from MiB / 1024), last expert imbalance. Depth 20 for the larger dense model, because the MoE slowdown is below 1.5x. Single run each. No OOM.
 
 - MoE slowdown is 1.16x (all 16 layers), 1.04x (last 4), 1.08x (last 8). Below upstream's 1.3-1.6x, so the proposal's Step 1-2 budget (based on 1.3-1.6x) is conservative. To re-cost from measured times.
-- Imbalance readings are at different steps (300 for full MoE, 100 for the partial runs), so they are not directly comparable.
+- Imbalance is from step 300 for full MoE but step 0 for the partial runs (read every 100 steps, and those runs end at 100), so the partial readings say nothing about trained balance.
 - Gate after Step 0: waiting for the user's decision before Step 1.
 
 ## 2026-12-18: Step 0 checks stopped, GPU profile
