@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 2: D1b running since 19:31 UTC, 2026-12-18; M1b queued after it. Next: record the noise margin, then M4, then the expert check on M4, then DT and LT |
+| Current step | 2: M1b running since 21:24 UTC, 2026-12-18. Next: record the noise margin, then M4, then the expert check on M4, then DT and LT |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
-| GPU-hours used | ~17.8 when D1b started (19:31 UTC, 2026-12-18) |
+| GPU-hours used | ~19.7 when M1b started (21:24 UTC, 2026-12-18) |
 
 ## Setup
 
@@ -46,7 +46,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | D2 | 7,168 | 3.53 | 0.773089 | 3.72 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoints 2,000/4,000/6,000 deleted, final kept. |
 | M2 | 7,168 | 4.07 | 0.755992 | 4.3 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.053 (step 7,100). FA3 on. Checkpoints 2,000/4,000/6,000 deleted, final kept. |
 | D1T (added after seeing M1, not in the original plan) | 4,128 | 2.03 | 0.793049 | 2.17 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoints 2,000/4,000 deleted, final kept. |
-| D1b | 3,584 | | | | |
+| D1b | 3,584 | 1.77 | 0.798469 | 1.88 | Seed 1, data seed 1. 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoint 2,000 deleted, final kept. |
 | M1b | 3,584 | | | | |
 | M4 | 14,336 | | | | |
 | DT | | | | | |
@@ -95,6 +95,14 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: D1b done, M1b started
+
+- D1b (seed 1, data seed 1): total training time 105.94 min (1.77 h), final `val_bpb` 0.798469 at step 3,584 (the run's minimum). Wall-clock 1.88 h (19:31 to 21:24 UTC). One epoch, no resume, no crash. Peak 48188.53 MiB (47.1 GiB). FA3 on.
+- D1b is 0.0008 below D1 (0.799244), from the seed and data order alone.
+- Validation: 3.171513 (0), 0.917168 (1,000), 0.856441 (2,000), 0.813822 (3,000), 0.798469 (3,584).
+- Checkpoints: 2,000 deleted; final kept.
+- M1b started 21:24 UTC with the same seed and data order. FA3 on.
 
 ## 2026-12-18: Planned after Step 2 (decided before M4)
 
