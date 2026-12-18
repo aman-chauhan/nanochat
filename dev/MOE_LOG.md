@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 1: D1, M1, D2, M2 done; D1T running since 17:13 UTC, 2026-12-18. Then the Step 1 gate. Step 2 not approved |
+| Current step | 2: D1T running since 17:13 UTC, 2026-12-18; D1b, then M1b, queued after it. Next: record the noise margin, then M4 |
 | Code commit | `e451268` (frozen when D1 starts) |
-| Approved | Steps 0-1 plus D1T, cap $95 |
-| GPU-hours used | ~15.7 at 17:18 UTC, 2026-12-18 (15.6 finished, 0.1 so far in D1T) |
+| Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
+| GPU-hours used | ~15.8 at 17:24 UTC, 2026-12-18 (15.6 finished, 0.2 so far in D1T) |
 
 ## Setup
 
@@ -95,6 +95,14 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-18: Step 2 approved
+
+- Step 1 gate: MoE is clearly better at 2x (margin 0.0171), so the Section 6 rule says continue. The user approved Step 2, with a cap of $265 for Steps 0-2. D1T's result will be recorded but does not change this plan.
+- Order: D1T (running), D1b, M1b, then the noise and the updated "clearly better" margin (Section 4) recorded here, then M4, then the `DT_STEPS` and `LT_STEPS` calculation recorded here, then DT, LT, and CORE for M4, DT and LT. One job at a time. Stop at the Step 2 gate.
+- LT uses depth 20, because the Step 0 slowdown (1.16x) is below 1.5x.
+- D1b and M1b are queued in tmux with the Appendix A commands. Each starts only if the run before it exited 0 with FA3 on, the pin check prints nothing, FA3 loads and the GPU is idle. M4 is not queued, because the margin must be recorded first.
+- The crash policy below applies.
 
 ## 2026-12-18: M2 done
 
