@@ -62,11 +62,20 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 ## Open items
 
-- [ ] Download 300 shards and retrain the tokenizer
+- [x] Download 300 shards and retrain the tokenizer
 - [ ] Run `scripts/step0_check.py` and fill the Step 0 table
 - [ ] Write and run the GPU profile (measurement only)
 - [ ] Re-cost Steps 1-2 from measured step times and the pod rate
 - [ ] Freeze the code commit before D1
+
+---
+
+## 2026-12-18: Data
+
+- 300 training shards (`shard_00000`-`shard_00299`) and the validation shard (`shard_06542`) are in `~/.cache/nanochat/base_data_climbmix`. No other files.
+- Tokenizer in `~/.cache/nanochat/tokenizer`: vocab 32,768, `token_bytes` length 32,768. Loads cleanly.
+- Validation shard: 84,992 rows.
+- Network volume: 33 GB used, 340 GB free.
 
 ---
 
