@@ -6,7 +6,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 2: M4 and its expert check are done; DT and LT lengths are set (16,651 and 4,550 steps). Next: DT, then LT |
+| Current step | 2: DT running since 08:13 UTC, 2026-12-19. Next: LT (depth 20), then CORE for M4, DT and LT, then the FP8 timing check, then the Step 2 gate |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
 | GPU-hours used | ~30.5 when M4 finished (08:11 UTC, 2026-12-19) |
@@ -49,8 +49,8 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | D1b | 3,584 | 1.77 | 0.798469 | 1.88 | Seed 1, data seed 1. 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoint 2,000 deleted, final kept. |
 | M1b | 3,584 | 2.05 | 0.785239 | 2.18 | Seed 1, data seed 1. 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.062 (step 3,500). FA3 on. Checkpoint 2,000 deleted, final kept. |
 | M4 | 14,336 | 8.20 | 0.735353 | 8.58 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.064 (step 14,300). FA3 on. Checkpoints 2,000 to 14,000 deleted, final kept. |
-| DT | | | | | |
-| LT | | | | | |
+| DT | 16,651 | | | | |
+| LT | 4,550 | | | | |
 
 **Comparisons** (margin = dense `val_bpb` - MoE `val_bpb`, so positive means MoE is better; "clearly better" needs at least 0.002, or more if the repeat pair raises it)
 
@@ -95,6 +95,10 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-19: DT started
+
+- DT started 08:13 UTC (16,651 steps). Pin clean, GPU idle, FA3 on. Its step-0 `val_bpb` is 3.171123, exactly equal to D1's.
 
 ## 2026-12-19: M4 done, expert check, DT and LT lengths
 
