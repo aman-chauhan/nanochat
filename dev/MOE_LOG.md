@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 2: DT running since 08:13 UTC, 2026-12-19. Next: LT (depth 20), then CORE for M4, DT and LT, then the FP8 timing check, then the Step 2 gate |
+| Current step | 2: LT (depth 20) running since 16:45 UTC, 2026-12-19. Next: CORE for M4, DT and LT, then the FP8 timing check, then the Step 2 gate |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
-| GPU-hours used | ~30.5 when M4 finished (08:11 UTC, 2026-12-19) |
+| GPU-hours used | ~39.1 when LT started (16:45 UTC, 2026-12-19) |
 
 ## Setup
 
@@ -49,7 +49,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | D1b | 3,584 | 1.77 | 0.798469 | 1.88 | Seed 1, data seed 1. 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoint 2,000 deleted, final kept. |
 | M1b | 3,584 | 2.05 | 0.785239 | 2.18 | Seed 1, data seed 1. 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.062 (step 3,500). FA3 on. Checkpoint 2,000 deleted, final kept. |
 | M4 | 14,336 | 8.20 | 0.735353 | 8.58 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.064 (step 14,300). FA3 on. Checkpoints 2,000 to 14,000 deleted, final kept. |
-| DT | 16,651 | | | | |
+| DT | 16,651 | 8.17 | 0.751209 | 8.53 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoints 2,000 to 16,000 deleted, final kept. |
 | LT | 4,550 | | | | |
 
 **Comparisons** (margin = dense `val_bpb` - MoE `val_bpb`, so positive means MoE is better; "clearly better" needs at least 0.002, or more if the repeat pair raises it)
@@ -60,7 +60,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | M2 vs D2, equal tokens | 0.0171 | Clearly better at 2x (margin 0.0171, above 0.002). MoE is better at both 1x and 2x. |
 | M1 vs D1T, equal time | 0.0082 | Clearly better at M1's training time (margin is above 0.002). Added after seeing M1. The threshold may rise after D1b and M1b. |
 | M1b vs D1b, equal tokens | 0.0132 | Clearly better at 1x. Average with M1 vs D1: 0.0138. |
-| M4 vs DT, equal time | | |
+| M4 vs DT, equal time | 0.0159 | Clearly better at M4's training time (margin is above 0.002). The primary comparison. |
 | M4 vs LT, equal time | | |
 
 ## Open items
@@ -95,6 +95,16 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-19: DT done, LT started
+
+- DT: total training time 490.10 min (8.17 h), final `val_bpb` 0.751209 at step 16,651 (the run's minimum). Wall-clock 8.53 h (08:13 to 16:45 UTC). One epoch, no resume, no crash. Peak 48188.53 MiB (47.1 GiB). FA3 on.
+- Training time is 0.35% below M4's 491.82 min.
+- **M4 vs DT at equal time: margin 0.751209 - 0.735353 = 0.0159, above 0.002, so MoE is clearly better.** One pair at this length; no repeat is required.
+- Reporting G (Section 6): DT trained on 1.16x M4's tokens (16,651 / 14,336) and did not catch up, so G > 1.16x at this length.
+- Validation: 3.171123 (0), 0.919417 (1,000), 0.889398 (2,000), 0.878351 (3,000), 0.871568 (4,000), 0.865763 (5,000), 0.858033 (6,000), 0.845891 (7,000), 0.834527 (8,000), 0.824523 (9,000), 0.814055 (10,000), 0.803430 (11,000), 0.792745 (12,000), 0.782454 (13,000), 0.772652 (14,000), 0.763526 (15,000), 0.755398 (16,000), 0.751209 (16,651).
+- Checkpoints: 2,000 to 16,000 deleted; final kept.
+- LT started 16:45 UTC (depth 20, 4,550 steps of 1,048,576 tokens). Pin clean, GPU idle, FA3 on. Step-0 `val_bpb` 3.171300; it differs from DT's because the model is a different size.
 
 ## 2026-12-19: DT started
 
