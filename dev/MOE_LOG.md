@@ -96,6 +96,21 @@ Known limits:
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
 
+## 2026-12-19: Data coverage for DT and LT (estimate, M4 running)
+
+- On disk: 300 training shards (00000-00299, no gaps) and the validation shard, `shard_06542.parquet`.
+- Tokens per shard: M2 used 84.1 shards for 3.758B tokens, so about 44.7M per shard after cropping. The 300 shards hold about 13.4B training tokens. File sizes in the unread shards match the read ones.
+- Needs, using M4's projected training time of 494 min (from its first 2,457 steps):
+
+| Run | Steps | Tokens | Tokens with 10% headroom | Shards with headroom |
+|---|---|---|---|---|
+| DT | ~16,710 | 8.76B | 9.64B | 216 of 300 |
+| LT | ~4,570 | 4.79B | 5.27B | 118 of 300 |
+
+- **No download is needed on this estimate.** Both runs stay within one epoch. DT is shorter than the proposal's 18,600-22,900 steps because the measured slowdown (about 1.16x) is below the assumed 1.3-1.6x.
+- If shards were ever added (`shard_00300` onward), from reading the code: validation stays `shard_06542`, because it is always the last file by name. M4 and DT use the default data seed (-1), which reads shards in name order, so new shards come after 00299 and the order of the first 300 does not change. This does not hold with `--data-seed` 0 or higher (D1b, M1b): the shuffle depends on the number of shards.
+- After M4, before DT: recompute DT's tokens from M4's measured training time, and download only missing shards if short. When DT starts, its step-0 `val_bpb` must equal D1's 3.171123 exactly; if not, stop and tell the user.
+
 ## 2026-12-18: M4 started
 
 - M4 started 23:36 UTC (14,336 steps, 7.5B tokens), after the updated margin was recorded and pushed. Pin clean, GPU idle, FA3 on.
