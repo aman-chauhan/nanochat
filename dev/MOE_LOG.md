@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 2: M4 running since 23:36 UTC, 2026-12-18. Next: the expert check on M4, then the `DT_STEPS` and `LT_STEPS` calculation, then DT and LT |
+| Current step | 2: M4 and its expert check are done; DT and LT lengths are set (16,651 and 4,550 steps). Next: DT, then LT |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
-| GPU-hours used | ~21.9 when M4 started (23:36 UTC, 2026-12-18) |
+| GPU-hours used | ~30.5 when M4 finished (08:11 UTC, 2026-12-19) |
 
 ## Setup
 
@@ -48,7 +48,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 | D1T (added after seeing M1, not in the original plan) | 4,128 | 2.03 | 0.793049 | 2.17 | 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoints 2,000/4,000 deleted, final kept. |
 | D1b | 3,584 | 1.77 | 0.798469 | 1.88 | Seed 1, data seed 1. 1 epoch, no resume, no crash. Peak 47.1 GiB. FA3 on. Checkpoint 2,000 deleted, final kept. |
 | M1b | 3,584 | 2.05 | 0.785239 | 2.18 | Seed 1, data seed 1. 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.062 (step 3,500). FA3 on. Checkpoint 2,000 deleted, final kept. |
-| M4 | 14,336 | | | | |
+| M4 | 14,336 | 8.20 | 0.735353 | 8.58 | 1 epoch, no resume, no crash. Peak 57.4 GiB. Last expert imbalance 0.064 (step 14,300). FA3 on. Checkpoints 2,000 to 14,000 deleted, final kept. |
 | DT | | | | | |
 | LT | | | | | |
 
@@ -95,6 +95,40 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-19: M4 done, expert check, DT and LT lengths
+
+- M4: total training time 491.82 min (8.20 h), final `val_bpb` 0.735353 at step 14,336 (the run's minimum). Wall-clock 8.58 h (23:36 to 08:11 UTC). One epoch, no resume, no crash. Peak 58729.55 MiB (57.4 GiB). FA3 on. Last expert imbalance 0.0635 (step 14,300).
+- Logged imbalance ran higher mid-run than in M1 and M2, mostly 0.13-0.18 between steps 5,200 and 7,900, then fell as the learning rate decayed.
+- Validation: 3.171123 (0), 0.908750 (1,000), 0.876057 (2,000), 0.863067 (3,000), 0.853955 (4,000), 0.846703 (5,000), 0.832019 (6,000), 0.818881 (7,000), 0.805920 (8,000), 0.793256 (9,000), 0.780263 (10,000), 0.767920 (11,000), 0.756354 (12,000), 0.745989 (13,000), 0.737481 (14,000), 0.735353 (14,336).
+- Checkpoints: 2,000 to 14,000 deleted; final kept.
+
+**Expert check on M4: WARN.** 0 FAIL, 5 WARN. Same script and thresholds as M1 and M2. The rule for M4 is to stop only on a FAIL, so the queue continues.
+
+- Load CV, layer mean: validation 0.062, training sample 0.066 (last logged value 0.064). Load per expert across all layers: 0.40x to 1.86x the mean.
+- Weakest expert contribution: 0.15x its layer's average. Routed / shared output: 0.07-0.96.
+- Bias flips (max layer) 19.9%. Near-ties (max layer) 22.6%. Specialization 0.477-0.757. Max expert weight cosine 0.005.
+- WARN layer 0: least-used expert at 0.40x the mean load.
+- WARN layer 0: busiest expert at 1.86x the mean load.
+- WARN layer 0: load CV 0.403.
+- WARN layer 2: expert 4 contributes 0.15x the layer's average expert output. New as a warning; the layer's weakest was 0.38x in M1 and M2.
+- WARN layer 15: routed output is 0.07x the shared expert's.
+
+| | M1 | M2 | M4 |
+|---|---|---|---|
+| Layer 0 load CV | 0.198 | 0.298 | 0.403 |
+| Layer 2 weakest contribution | 0.38 | 0.38 | 0.15 |
+| Layer 14 routed / shared | 0.36 | 0.19 | 0.28 |
+| Layer 15 routed / shared | 0.17 | 0.10 | 0.07 |
+
+- The expectation recorded after M2 holds for layer 15, which keeps falling with run length. It does not hold cleanly for layer 14, which rose from M2 to M4. One seed per length.
+
+**DT and LT lengths** (Appendix A, recorded before either run)
+
+- `t_dense` = 211.53 min x 60 / 7,157 = 1.773341 s
+- `DT_STEPS` = 491.82 x 60 / 1.773341 + 11 = 16,651.5, rounded down to **16,651**
+- `LT_STEPS` = 491.82 x 60 / 6.501 + 11 = 4,550.2, rounded down to **4,550** (depth 20)
+- Tokens: DT 8.73B (9.60B with 10% headroom, 215 of 300 shards), LT 4.77B (5.25B, 118 shards). About 13.4B are on disk, so no download is needed. All 300 training shards and `shard_06542` are present.
 
 ## 2026-12-19: Data coverage for DT and LT (estimate, M4 running)
 
