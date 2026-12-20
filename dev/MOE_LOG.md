@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | **Stopped on a FAIL in M4b's expert check; waiting for the user.** M4b trained cleanly (done 13:01 UTC, 2026-12-20). LTb has not started, so M4 vs LT is not decided. The GPU has been idle since 13:02 UTC. Step 3 waits for the user's go |
+| Current step | LTb (LT with seed 1) running since 15:04 UTC, 2026-12-20, approved by the user after M4b's expert check FAIL. Next: the decision on M4 vs LT. Step 3 waits for the user's go |
 | Code commit | `e451268`, frozen since D1 started |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74; stop and ask if heading past $80. Rounding check, $2 (done) |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 0.99 ($4.36). M4b and its expert check: 8.56 ($37.58 of about $74). LTb: not started |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 0.99 ($4.36). M4b and its expert check: 8.56 ($37.58 of about $74). LTb: in progress, to be added when it finishes |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -59,7 +59,7 @@ The validity audit's short GPU use was not timed and is not included.
 **Seeds**
 
 - D1, M1, D2, M2, D1T, M4, DT, LT: default seed (42) and default data order (shards by name). Step-0 `val_bpb` is 3.171123 at depth 16 and 3.171300 at depth 20.
-- D1b, M1b, M4b, LTb: `--seed=1 --data-seed=1`, which changes the initial weights and shuffles the 300 training shards. Step-0 `val_bpb` is 3.171513 at depth 16. The validation shard never changes.
+- D1b, M1b, M4b, LTb: `--seed=1 --data-seed=1`, which changes the initial weights and shuffles the 300 training shards. Step-0 `val_bpb` is 3.171513 at depth 16 and 3.171034 at depth 20. The validation shard never changes.
 
 ## Results
 
@@ -129,8 +129,9 @@ Limits of the gate result:
 
 **Open items**
 
-- [ ] User's decision after M4b's expert check FAIL (layer 1, expert 1), including what to do with its intermediate checkpoints
-- [ ] LTb (not started); then apply the decision rule
+- [ ] LTb (running); then apply the decision rule
+- [ ] User's decision on M4b's intermediate checkpoints: use them to find when layer 1's expert 1 died, or delete them
+- [x] User's decision after M4b's expert check FAIL: keep M4b as it is and run LTb
 - [ ] User's decision on Step 3
 - [ ] User's decision on adopting the dispatch rewrite or the weight cache (a new pin would be needed)
 - [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin)
@@ -564,6 +565,12 @@ What the saved check output shows:
 - Layer 15's routed / shared output is 0.18 in M4b against 0.07 in M4, and layer 14's is 0.09 against 0.28. In both runs the routed experts add little in one of the last two layers, but not in the same one.
 
 Under the rule (stop only on a FAIL), LTb was not started. All of M4b's checkpoints are kept for now, since the intermediate ones could show when the expert died.
+
+### 2026-12-20 15:09: LTb started
+
+- After the FAIL, the user approved starting LTb with the planned command. M4b stays as a valid result, and the decision rule is unchanged. LTb is dense, so the failure cannot affect it. M4b's intermediate checkpoints are held until the user decides on them.
+- LTb started 15:04 UTC, 4,550 steps. Pin clean, GPU idle, FA3 on, data seed 1. Step-0 `val_bpb` 3.171034; there is no earlier seed-1 value at depth 20 to compare it with (3.171300 with seed 42).
+- The GPU was idle from 13:02 to 15:04 UTC.
 
 ## Speed study
 
