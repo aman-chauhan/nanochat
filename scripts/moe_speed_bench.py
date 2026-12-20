@@ -62,6 +62,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import re
 import statistics
 import subprocess
 import sys
@@ -575,8 +576,14 @@ from scripts.step0_profile import classify as step0_classify
 
 
 def classify_with_casts(kernel, op, dims):
-    """step0_profile's components, with dtype conversions and copies counted separately."""
-    if "_to_copy" in kernel.lower() or op.lower().endswith(("_to_copy", "::copy_")):
+    """step0_profile's components, with pure dtype conversions counted separately. Only kernels that do
+    nothing but convert count: torch.compile names a fused kernel after every op in it, and most fused
+    elementwise kernels (RMSNorm, the loss, activations) include a cast. Matching "_to_copy" anywhere put
+    372 ms of such work in this bucket in the 2026-12-20 H100 run. dev/moe_trace_breakdown.py splits a
+    trace by what each kernel does."""
+    k = kernel.lower()
+    if re.fullmatch(r"triton_\w+?_fused__to_copy_\d+", k) or "grouped_mm__to_copy_transpose" in k \
+            or op.lower().endswith(("::_to_copy", "::copy_")):
         return "conversions and copies"
     return step0_classify(kernel, op, dims)
 

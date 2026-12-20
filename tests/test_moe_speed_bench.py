@@ -11,8 +11,13 @@ from scripts.moe_speed_bench import classify_with_casts
 
 
 @pytest.mark.parametrize("kernel,op,expected", [
-    ("triton_poi_fused__to_copy_mul_3", "", "conversions and copies"),
+    # only pure conversions count; fused kernels that merely include a cast don't (names from the H100 trace)
+    ("triton_poi_fused__to_copy_6", "", "conversions and copies"),
+    ("triton_poi_fused__grouped_mm__to_copy_transpose_15", "", "conversions and copies"),
     ("elementwise_kernel", "aten::_to_copy", "conversions and copies"),
+    ("triton_poi_fused__to_copy_mul_3", "", "other"),
+    ("triton_per_fused__fused_rms_norm_backward__to_copy_mul_14", "", "other"),
+    ("triton_red_fused__log_softmax__to_copy__unsafe_view_div_mul_prepare_softmax_online_tanh_view_55", "", "other"),
     ("radix_sort", "aten::sort", "sort and recombine"),
     ("flash::FlashAttnFwdSm90", "", "attention"),
 ])

@@ -46,6 +46,40 @@ FP8 converts Linear layers as `base_train --fp8` does, so the routed experts sta
 - **Weight cache:** bit-identical on BF16 layers. With an FP8 shared expert, an eager refresh differs slightly (at most 0.8% of elements; about 40x below the envelope), and a compiled refresh is bit-identical.
 - **Cause of the FP8 difference:** torch.compile computed a different FP8 scale from eager code for 10 of 67 weights, with identical quantized bytes. Hence the rule: refresh the way the model runs. `base_train` refuses `--fp8` with `--cache-weights=eager`.
 
+## Where the MoE step's time goes (H100 traces, 2026-12-20)
+
+`dev/moe_trace_breakdown.py` splits the bench's profiler traces by what each kernel does. GPU kernel time per optimizer step (8 micro-steps), MoE with the dispatch rewrite; idle gaps between kernels (about 80 ms) not included:
+
+| Component | BF16 ms | FP8 ms | MoE only? |
+|---|---|---|---|
+| Routed expert matmuls (grouped) | 323 | 315 | Yes |
+| Attention projections | 293 | 183 | |
+| RMSNorm, with fused adds and gathers | 294 | 293 | |
+| Shared expert matmuls | 282 | 155 | |
+| Attention core (FA3) | 197 | 192 | |
+| lm_head matmuls | 132 | 77 | |
+| relu² activation | 112 | 194 | |
+| Loss (softcap, log-softmax, NLL) | 78 | 86 | |
+| Optimizer step | 54 | 54 | Partly: 4.5x the MLP parameters |
+| Other fused elementwise | 30 | 222 | |
+| Dispatch and combine (gathers, scatters) | 29 | 47 | Yes |
+| Router matmuls (8 outputs) | 24 | 23 | Yes |
+| Top-k | 19 | 18 | Yes |
+| Expert weight casts, forward | 18 | 18 | Yes |
+| Expert gradient accumulation | 15 | 15 | Yes |
+| Sort and count | 11 | 11 | Yes |
+| Other (embeddings, gates, casts, small) | 38 | 38 | |
+| **Total kernel time** | **1948** | **1942** | |
+
+What it shows:
+- **The bench's "conversions and copies" bucket (372 ms) was mislabeled.** It counted any kernel with `_to_copy` in its name, and torch.compile names fused kernels after every op they contain. Most were RMSNorm, the loss and activations. Real dtype conversions are about 30 ms per step. Fixed in the bench.
+- **Grouped matmuls are less efficient.** With top-1 routing, each token's routed expert does exactly the shared expert's FLOPs, yet the grouped kernels take 323 ms against 282 for the shared expert's ordinary GEMMs: 15% slower, about 41 ms. The largest single MoE inefficiency.
+- **The small MoE-only pieces add up:** router matmuls 24, top-k 19, dispatch and combine 29, sort and count 11, expert weight casts 18, expert gradient accumulation 15. About 115 ms.
+- **FP8 is a wash for MoE.** It saves about 299 ms of matmul time and adds about 300 ms of quantization work (activations and gradients, fused into neighboring kernels). Charging each quantization kernel to the matmul it feeds (a heuristic): the shared expert nets about +22 ms, attention projections about 0, lm_head about -13. Since a routed expert has the shared expert's shapes, FP8 routed experts could at best net about as much as the shared expert, roughly 1% of the step. Quantization work scales with tokens x (in + out) and matmul work with tokens x in x out, so FP8 pays more for wider layers: dense's 4096-wide MLP is why dense gains 7.8% from FP8. FP8 experts look more promising at larger widths than at depth 16.
+- **No dense trace was saved** (the bench profiles MoE only), so the MoE-minus-dense split above is inferred from what only MoE runs, not measured.
+
+Candidates with no custom kernels, each still to be measured and judged by the rounding check: top-1 by `max` instead of `topk` (up to about 15 ms; tie-breaking must match); computing the router's 8 outputs in the shared expert's first GEMM, which reads the same input (up to about 20 ms; changes rounding); the weight cache (about 12 ms); the fused combine (about 4 ms over the rewrite).
+
 ## How to run
 
 ```bash
@@ -60,8 +94,8 @@ Results go to `run_records/moe_speed/`. The weight cache is opt-in: `base_train 
 
 ## Open items
 
-1. **FP8 routed experts.** This is the change that could alter Karpathy's verdict on MoE under FP8, and it's not started. It needs an FP8 grouped matmul for the experts. The weight cache removes only a small part of the cost: per MoE layer and micro-step, the activations to quantize (about 400M values) far outnumber the expert weights (about 67M). That's a rough count, not a measurement.
-2. **Remaining overhead.** Sorting and recombining still cost 46 ms per step. The profile's "conversions and copies" bucket (372 ms per MoE step) hasn't been broken down.
+1. **FP8 routed experts.** Not started, and the traces argue against it at depth 16: FP8 already nets about zero for MoE, and routed experts have the shared expert's shapes, which net only about 1% of the step. Worth revisiting at larger widths. The weight cache doesn't change this: weights are about a tenth of the quantization work.
+2. **Remaining overhead.** See "Where the MoE step's time goes": grouped-matmul inefficiency (about 41 ms) and about 115 ms of small MoE-only kernels. A dense trace (5-10 min of GPU) would turn the inferred MoE-minus-dense split into a measured one.
 3. **Weight cache on the H100 with `fc5dd89` defaults.** Optional: rerun `--part=weight-cache` (about 45 min) to confirm the compiled-refresh layer checks.
 4. **Upstream pull request for the dispatch rewrite.** It would need porting onto upstream's current MoE code, then rerunning the bench and the rounding check.
 
@@ -73,3 +107,4 @@ Results go to `run_records/moe_speed/`. The weight cache is opt-in: `base_train 
 | `327cf3e` | Optional once-per-step weight cache, `--cache-weights`, tests, bench part `weight-cache` |
 | `103d4a6` | Bench part `rounding` and its pass rule |
 | `fc5dd89` | Refresh the way the model runs (FP8 needs compiled refresh); bench notes point to the rounding check |
+| (next) | `dev/moe_trace_breakdown.py`, the step-time breakdown above, and the bench's "conversions and copies" bucket fixed |
