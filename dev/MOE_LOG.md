@@ -113,6 +113,7 @@ Known limits:
 
 - One pair per comparison at this length. The only noise estimate is at 1x.
 - LT trained 1.8% less time than M4, DT 0.35% less.
+- M4 had three slow steps (6,048, 6,056 and 6,071: 6.3, 12.8 and 12.0 s against a median of 2.05 s), cause unknown. They added about 25 s (0.09%) to its training time. DT and LT were sized from that total, so they got slightly more time, not less.
 - Weight decay is not adjusted for run length (Section 11). This could favor LT over M4, and M4 slightly over DT.
 - All learning results are BF16. With `--fp8` the slowdown is larger (next entry), and no FP8 model was trained to length.
 - The MoE settings were swept upstream at depth 16; LT is not proven to be the best dense model for this time.
