@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | M4 vs LT decided: "M4 beats LT" stands (average margin 0.0064 over two seeds). Next, approved: M4b checkpoint check, then speed bench session B. Step 3 waits for the user's go |
+| Current step | "M4 beats LT" stands (average margin 0.0064 over two seeds). M4b checkpoint check done. Next, approved: speed bench session B. Step 3 waits for the user's go |
 | Code commit | `e451268`, frozen since D1 started |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 0.99 ($4.36). M4b and its expert check 8.56, LTb 8.25: 16.81 ($73.78 of about $74) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 0.99 ($4.36). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -75,7 +75,7 @@ The validity audit's short GPU use was not timed and is not included.
 
 **Training runs**
 
-Every finished run: one epoch, no resume, no crash, FA3 on, final `val_bpb` is the run's minimum, only the final checkpoint kept (M4b: all kept for now, because its expert check failed).
+Every finished run: one epoch, no resume, no crash, FA3 on, final `val_bpb` is the run's minimum, only the final checkpoint kept (M4b also keeps steps 4,000 and 6,000, either side of its expert's death).
 
 | Run | Model | Seed | Steps | Tokens | Training time (min) | Training time (h) | Final `val_bpb` | GPU-hours | Peak (GiB) | Last expert imbalance |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -130,7 +130,7 @@ Limits of the gate result:
 **Open items**
 
 - [x] LTb, and the decision rule for M4 vs LT: "M4 beats LT" stands
-- [ ] User's decision on M4b's intermediate checkpoints: use them to find when layer 1's expert 1 died, or delete them
+- [x] When M4b's layer 1 expert 1 died: between steps 4,000 and 6,000 (checkpoints 4,000, 6,000 and 14,336 kept)
 - [x] User's decision after M4b's expert check FAIL: keep M4b as it is and run LTb
 - [ ] User's decision on Step 3
 - [ ] User's decision on adopting the dispatch rewrite or the weight cache (a new pin would be needed)
@@ -153,6 +153,7 @@ Limits of the gate result:
 - **BF16 only.** All learning results are BF16. With `--fp8` the slowdown rises from 1.16x to 1.24x, and no FP8 model was trained to length.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Upstream figures** (1.1x compute efficiency, 1.3-1.6x slowdown) come only from the `moe3` commit message.
+- Aux-loss-free balancing hides dead experts: load stays normal while the gate goes to zero. M4b lost layer 1's expert 1 at 4x with no visible cost to val_bpb. A fix (for example router weight decay) would need a new pin, so it's out of scope for this study.
 
 ## History
 
@@ -585,6 +586,30 @@ Under the rule (stop only on a FAIL), LTb was not started. All of M4b's checkpoi
 - Noise at 4x: between seeds, MoE moved by 0.0003 (M4 0.735353, M4b 0.735640) and the larger dense model by 0.0004 (LT 0.741725, LTb 0.742129). The M4-LT margin moved by 0.0001, well under 0.002, so the threshold is not called into question.
 - Time match: LTb trained 482.19 min, 1.6% less than M4b's 489.89 (within 5%). Its steps ran at about 6.36 s, against the 6.50 s that set its length, as with LT.
 - M4b and LTb together: 16.81 GPU-hours ($73.78), within the approved $74. The GPU was also idle from 13:02 to 15:04 UTC, which is not counted.
+
+### 2026-12-20 23:26: When M4b's expert died; new rule for expert-check FAILs
+
+**Trajectory.** Requested by the user at 17:11 UTC. The same script and thresholds on each of M4b's intermediate checkpoints, oldest first, 23:20 to 23:25 UTC (0.08 GPU-hours, $0.35). Exit 0. "Dead" is the script's FAIL level, a contribution below 0.10x the layer's average expert, fixed before looking. Output: `run_records/expert_check/M4b_steps`.
+
+| Step | Mean gate | Contribution | Token share | Balancing bias | Dead | Weakest expert elsewhere |
+|---|---|---|---|---|---|---|
+| 2,000 | 0.75 | 1.57x | 0.3% | +0.086 | no | layer 8 expert 0: 0.36x |
+| 4,000 | 0.089 | 0.20x | 2.1% | +0.089 | no | layer 6 expert 1: 0.34x |
+| 6,000 | 1e-22 | 0.00x | 13.1% | +0.102 | yes | layer 6 expert 1: 0.35x |
+| 8,000 | 0 | 0.00x | 0.0% | +0.101 | yes | layer 8 expert 0: 0.29x |
+| 10,000 | 0 | 0.00x | 0.0% | +0.113 | yes | layer 8 expert 0: 0.34x |
+| 12,000 | 0 | 0.00x | 0.0% | +0.113 | yes | layer 0 expert 3: 0.38x |
+| 14,000 | 1e-20 | 0.00x | 14.9% | +0.120 | yes | layer 8 expert 0: 0.37x |
+| 14,336 | 1e-20 | 0.00x | 15.5% | +0.115 | yes | layer 8 expert 0: 0.34x |
+
+- **Died between steps 4,000 and 6,000, after starving from the start.** At step 2,000 it already got only 0.3% of tokens (a FAIL on low load, 0.03x the mean). By 4,000 its share was 2.1% and its gate had fallen to 0.089 (contribution 0.20x, a WARN). By 6,000 the gate was 1e-22. Gradual decline, then collapse; checkpoints 2,000 steps apart cannot say how fast the last part was.
+- **After death, its tokens swing between it and expert 6.** Expert 1's and expert 6's balancing biases stay within 0.001 (one update step) of each other. When expert 1's is higher (6,000, 14,000, 14,336), it takes 13-16% of tokens and gives them zero output. When expert 6's is higher (8,000-12,000), expert 6 takes them, with a low gate (0.37-0.41 on average, against 0.82-0.99 otherwise). Layer 1's load CV swings with it, 0.04-0.12 against 0.51-0.57, and the training sample agrees with validation each time. Measured at the checkpoints only; how often it flips between them is not known.
+- No other expert crossed the FAIL level at any checkpoint. The weakest elsewhere stayed at 0.29-0.38x, mostly layer 8 expert 0.
+- Checkpoints: kept 4,000 (the last before death), 6,000 (the first after) and 14,336 (final). Deleted 2,000, 8,000, 10,000, 12,000 and 14,000.
+
+**Rule change (user, 17:11 UTC, from now on including Step 3).** An expert-check FAIL no longer stops the queue. Log it, keep that run's checkpoints, and continue. Stop only if the run itself looks wrong (`val_bpb`, a crash, a resume).
+
+**Known limit added** (user's wording) under Open items and known limits: aux-loss-free balancing hides dead experts.
 
 ## Speed study
 
