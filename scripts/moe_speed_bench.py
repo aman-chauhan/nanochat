@@ -918,6 +918,33 @@ def time_configs(configs, args, reps=None, profile=True):
 
 
 # -----------------------------------------------------------------------------
+# Part "fp8-layers" (plan A3, B4, B5): which Linear layers does FP8 pay for, measured one type at a time
+
+FP8_ABLATION = {"dense": ("attention", "mlp", "lm_head"), "exact": ("attention", "shared", "lm_head")}
+
+
+def run_fp8_layers_part(args, sh):
+    d = args.depth
+    base = [config(m, depth=d, fp8=f) for m in FP8_ABLATION for f in ("none", "all")]
+    single = [config(m, depth=d, fp8=f) for m in FP8_ABLATION for f in FP8_ABLATION[m]]
+    st = time_configs(base, args)                                   # repeats and profiles for the baselines
+    st.update(time_configs(single, args, reps=1, profile=False))    # one process per single layer type
+    with open(os.path.join(args.out_dir, f"report_fp8_layers_d{d}.json"), "w") as f:
+        json.dump({k: {kk: v[kk] for kk in ("config", "ms_per_step", "ms_runs", "spread", "tokens_per_step")} for k, v in st.items()}, f, indent=2)
+    ms = lambda m, f: st[config_tag(config(m, depth=d, fp8=f))]["ms_per_step"]
+    print(f"\nFP8 by layer type, depth {d}, ms per step ({st[config_tag(base[0])]['tokens_per_step']:,} tokens). "
+          "Negative = FP8 saves time.")
+    for m, label in (("dense", "Dense"), ("exact", "MoE")):
+        none = ms(m, "none")
+        print(f"  {label}: BF16 {none:.1f} ms (spread {st[config_tag(config(m, depth=d))]['spread']:.1f})")
+        for f in FP8_ABLATION[m]:
+            print(f"    FP8 {f:<10} {ms(m, f) - none:+8.1f} ms ({ms(m, f) / none - 1:+.1%})")
+        sum_single = sum(ms(m, f) - none for f in FP8_ABLATION[m])
+        print(f"    FP8 all        {ms(m, 'all') - none:+8.1f} ms ({ms(m, 'all') / none - 1:+.1%}); single types summed {sum_single:+.1f} ms")
+    print(f"  MoE / dense: BF16 {ms('exact', 'none') / ms('dense', 'none'):.4f}x, FP8 {ms('exact', 'all') / ms('dense', 'all'):.4f}x")
+
+
+# -----------------------------------------------------------------------------
 # Part "determinism" (plan A6, B1): a measuring tool, never used for training
 
 DIVERGENCE_FACTOR = 2.0 # fast path: a change may diverge from the pinned code by at most 2x the pinned code's own divergence
@@ -1004,7 +1031,7 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
 
 def main():
     p = argparse.ArgumentParser(description="Speed checks for the MoE dispatch rewrite and the weight cache")
-    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism"], default="dispatch")
+    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism", "fp8-layers"], default="dispatch")
     p.add_argument("--smoke", action="store_true", help="tiny shapes on CPU: verify and layer timing only")
     p.add_argument("--out-dir", type=str, default="run_records/moe_speed")
     p.add_argument("--reps", type=int, default=2, help="timing processes per configuration")
@@ -1033,6 +1060,8 @@ def main():
         return run_rounding_part(args, sh)
     if args.part == "determinism":
         return run_determinism_part(args, sh)
+    if args.part == "fp8-layers":
+        return run_fp8_layers_part(args, sh)
     report = {"verify": verify(sh)}
     if not args.smoke:
         report["verify"].update(verify_training())
