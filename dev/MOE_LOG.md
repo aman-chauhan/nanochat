@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | "M4 beats LT" stands (average margin 0.0064 over two seeds). M4b checkpoint check done. Next, approved: speed bench session B. Step 3 waits for the user's go |
+| Current step | "M4 beats LT" stands (average margin 0.0064 over two seeds). Speed bench session B stopped on a failure in its first part (23:43 UTC); waiting for the user. The GPU has been idle since 23:43 UTC. Step 3 waits for the user's go |
 | Code commit | `e451268`, frozen since D1 started |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 0.99 ($4.36). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 1.27 ($5.57). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -613,7 +613,7 @@ Under the rule (stop only on a FAIL), LTb was not started. All of M4b's checkpoi
 
 ## Speed study
 
-Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 0.99 h, $4.36.
+Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 1.27 h, $5.57.
 
 **Rule.** Reject any change that alters model outputs beyond normal rounding (Section 9). Bit-identity is sufficient but not required. Any change to code that dense also runs applies to dense too, and needs a new pin before Step 3.
 
@@ -683,6 +683,17 @@ A change passes if every tensor differs from the current compiled code by no mor
 - The bench's maximum of 4.0 is in gradients with values up to 1.2e+03 (router) and 8.1e+02 (`w_up`).
 - FP8 scales differ between eager and compiled code for 10 of 67 weights, with no difference in the quantized bytes. That fits the cache differing only with the eager refresh.
 - The check covers single layers, not full training.
+
+### Session B (2026-12-20, 23:26 to 23:43): stopped in part 1
+
+Branch `moe-speed` at `77bf759`, plan `dev/MOE_SPEED_PLAN.md` (B1-B6), approved by the user at about 19:10 UTC with a budget of about $14 (stop and ask past $18). The local `moe-speed` branch was 12 commits behind origin with none of its own, so it was pointed at `origin/moe-speed` instead of merged. Started after LTb and the M4b checkpoint check. 16.6 min, 0.28 h, $1.21. Afterwards back on `small-scale-moe`, pin check clean. Log: `run_records/logs/speed_B.log`.
+
+- **B1 (`--part=determinism`) failed, exit 1.** A worker subprocess, deterministic 3-step training for the `expert_loop` candidate, exited with an error. The bench captures worker output, so the error message was not saved. Under the user's rule, nothing was retried and B2-B6 did not run. The trace breakdown, also requested, had no new traces to read.
+- What B1 finished before the failure (its report is written only at the end, so these come from the order of the code and its per-step files):
+  - Pinned code, depth 16: 2,080.1 ms per step normally, 2,585.4 ms with the deterministic settings (+24.3%). One process each, 30 timed steps.
+  - Under the deterministic settings the pinned code repeated itself over 3 training steps: the candidate checks only run when its two hashes match. The hash values and the operator survey were not saved.
+  - The `exact`, `fused`, `exact` with compiled cache, `top1max` and `router_shared` deterministic runs completed; their results were not saved.
+- Likely cause, not confirmed: `expert_loop` replaces the grouped kernel with a per-expert loop that reads token counts on the host. The CPU tests could not exercise this on a GPU, since on the CPU the pinned code already uses that loop. It may also fail in B3, which times the same variant.
 
 ## Corrections
 
