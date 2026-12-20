@@ -6,7 +6,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | Step 2 done; stopped at the Step 2 gate, waiting for the user's decision. The Section 7 rule says go to Step 3. GPU idle since 02:32 UTC, 2026-12-20 |
+| Current step | Step 2 done. The user asked for the MoE speed bench first (2026-12-20, ~1 h, $8 budget); it is starting now. Step 3 waits for the user's separate go |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
 | GPU-hours used | ~49.0 (about $215 of the $265 cap; run time only, idle pod time not included) |
