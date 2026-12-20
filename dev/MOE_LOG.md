@@ -6,7 +6,7 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | Approved repeats with seed 1: rounding check (speed study) first, then M4b, then LTb. Step 3 waits for the user's go |
+| Current step | M4b (M4 with seed 1) running since 04:28 UTC, 2026-12-20. Next: expert check on M4b, then LTb. Step 3 waits for the user's go |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). Repeats M4b and LTb plus M4b's expert check, about $74; stop and ask if heading past $80. Rounding check, $2 (speed study) |
 | GPU-hours used | ~49.0 for Steps 0-2 (about $215 of the $265 cap), plus 0.98 for the speed bench ($4.30 of its $8). Run time only, idle pod time not included |
@@ -95,6 +95,12 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-20: Rounding check (speed study) done, M4b started
+
+- Rounding check: `moe-speed` at `103d4a6`, `--part=rounding`, 04:27:15 to 04:28:01 UTC (46 s, about $0.06 of $2), exit 0. **Every change passes as normal rounding**: the dispatch rewrite (exact and fused), and the weight cache (eager and compiled refresh) on a BF16 MoE layer, a MoE layer with an FP8 shared expert and an FP8 linear layer. The current code compiled twice is identical in every case. Back on `small-scale-moe`, pin check clean.
+- M4b started 04:28 UTC, 14,336 steps. Pin clean, GPU idle, FA3 on. Step-0 `val_bpb` 3.171513, exactly equal to M1b's.
+- Data: the shuffled order has room for both runs within one epoch. By file size, M4b needs about as many shards as M4 (169 of 300) and LTb as LT (107 of 300).
 
 ## 2026-12-20: Repeats of M4 and LT approved, decision rule fixed
 
