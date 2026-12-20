@@ -73,10 +73,48 @@ import torch
 from nanochat.moe import MoE, Permute
 
 VARIANTS = ("reference", "exact", "fused")
-TOTAL_BATCH_SIZE = 524288
-WARMUP_STEPS = 11
-TIMED_STEPS = 30
 PROFILED_STEPS = 2
+# Per depth: device batch, warm-up and timed steps. Depth 24 MoE at device batch 16 would need about
+# 78 GB of the H100's 80 by the depth-16 run's memory per token, hence 8.
+DEPTH_DEFAULTS = {16: dict(device_batch_size=32, warmup=11, timed=30),
+                  24: dict(device_batch_size=8, warmup=6, timed=12),
+                  2: dict(device_batch_size=1, warmup=1, timed=2)} # depth 2: CPU plumbing tests only
+SEQ_LEN = {2: 256} # CPU tests; every GPU depth trains at 2048
+ACCUM = 8 # micro-steps per optimizer step at every depth, as in the depth-16 study runs
+FP8_SCOPES = ("none", "all", "attention", "shared", "mlp", "lm_head")
+
+
+def model_shape(depth):
+    """base_train's sizing: width depth * 64 rounded up to the 128 head size, one head per 128."""
+    n_embd = -(-depth * 64 // 128) * 128
+    return dict(n_layer=depth, n_embd=n_embd, n_head=n_embd // 128)
+
+
+def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off", rep=0, device_batch_size=None):
+    """One training configuration for a worker. fp8: "none", "all" (base_train --fp8), or a comma list of
+    FP8_SCOPES to convert only those Linear layers. rep numbers repeat processes."""
+    d = DEPTH_DEFAULTS[depth]
+    assert fp8 in ("none", "all") or all(x in FP8_SCOPES[2:] for x in fp8.split(",")), fp8
+    return dict(variant=variant, depth=depth, fp8=fp8, fp8_experts=fp8_experts, cache=cache, rep=rep,
+                device_batch_size=device_batch_size or d["device_batch_size"], warmup=d["warmup"], timed=d["timed"])
+
+
+def config_tag(c):
+    """File-name tag. Defaults add nothing, so earlier result files keep their names (step_exact_fp8.json)."""
+    parts = [c["variant"]]
+    if c["depth"] != 16:
+        parts.append(f"d{c['depth']}")
+    if c["fp8"] == "all":
+        parts.append("fp8")
+    elif c["fp8"] != "none":
+        parts.append("fp8-" + c["fp8"].replace(",", "+"))
+    if c["fp8_experts"]:
+        parts.append("fp8x")
+    if c["cache"] != "off":
+        parts.append(f"cache-{c['cache']}")
+    if c["rep"]:
+        parts.append(f"rep{c['rep']}")
+    return "_".join(parts)
 
 
 def reference_forward(self, x):
@@ -128,10 +166,11 @@ def use(variant):
 # -----------------------------------------------------------------------------
 # Shapes
 
-def shapes(smoke):
+def shapes(smoke, depth=16):
     if smoke:
-        return dict(device="cpu", n_layer=2, n_embd=128, n_head=2, B=2, S=64, vocab=None, dtype=torch.float32)
-    return dict(device="cuda", n_layer=16, n_embd=1024, n_head=8, B=32, S=2048, vocab=None, dtype=torch.bfloat16)
+        return dict(device="cpu", n_layer=2, n_embd=128, n_head=2, B=2, S=64, vocab=None, dtype=torch.float32, depth=depth)
+    return dict(device="cuda", **model_shape(depth), B=DEPTH_DEFAULTS[depth]["device_batch_size"], S=2048, vocab=None,
+                dtype=torch.bfloat16, depth=depth)
 
 
 def make_layer(sh, seed=0):
@@ -188,11 +227,7 @@ def verify_training(steps=3):
     """Compiled training steps of the depth-16 MoE model on the same data: reference twice, then exact.
     Flash Attention's backward is not deterministic on GPU, so reference vs reference is the control:
     exact vs reference only means something if the control is identical."""
-    runs = []
-    for v in ("reference", "reference", "exact"):
-        r = subprocess.run([sys.executable, "-m", "scripts.moe_speed_bench", "--worker=train_hash", f"--variant={v}",
-                            f"--steps={steps}"], check=True, capture_output=True, text=True)
-        runs.append(json.loads(r.stdout.strip().splitlines()[-1]))
+    runs = [run_worker("train_hash", config(v), steps=steps) for v in ("reference", "reference", "exact")]
     ref, ref2, exact = runs
     loss_diff = lambda a, b: max(abs(x - y) for x, y in zip(a["losses"], b["losses"]))
     return dict(train_control_identical=ref["hash"] == ref2["hash"], train_weights_identical=ref["hash"] == exact["hash"],
@@ -282,10 +317,7 @@ def verify_cache_training(steps=3):
     """Compiled training steps on the same data, cache off vs eager vs compiled refresh, per model and
     precision. Flash Attention's backward may not be deterministic, so dense bf16 runs twice as a control."""
     def run(variant, fp8, cache):
-        r = subprocess.run([sys.executable, "-m", "scripts.moe_speed_bench", "--worker=train_hash", f"--variant={variant}",
-                            f"--steps={steps}", f"--cache-weights={cache}"] + (["--fp8"] if fp8 else []),
-                           check=True, capture_output=True, text=True)
-        return json.loads(r.stdout.strip().splitlines()[-1])
+        return run_worker("train_hash", config(variant, fp8="all" if fp8 else "none", cache=cache), steps=steps)
     loss_diff = lambda a, b: max(abs(x - y) for x, y in zip(a["losses"], b["losses"]))
     out = {}
     for variant, fp8 in CACHE_CONFIGS:
@@ -304,15 +336,8 @@ def run_weight_cache_part(args, sh):
     report = {"verify": verify_cache_layers(sh)}
     if not args.smoke:
         report["verify"].update(verify_cache_training())
-        report["step"] = {}
-        for variant, fp8 in CACHE_CONFIGS:
-            for c in modes(fp8):
-                t = tag(variant, fp8, c)
-                subprocess.run([sys.executable, "-m", "scripts.moe_speed_bench", "--worker=step", f"--variant={variant}",
-                                f"--device-batch-size={args.device_batch_size}", f"--out-dir={args.out_dir}", f"--cache-weights={c}"]
-                               + (["--fp8"] if fp8 else []) + (["--no-profile"] if args.no_profile else []), check=True)
-                with open(os.path.join(args.out_dir, f"step_{t}.json")) as f:
-                    report["step"][t] = json.load(f)
+        report["step"] = time_configs([config(variant, fp8="all" if fp8 else "none", cache=c)
+                                       for variant, fp8 in CACHE_CONFIGS for c in modes(fp8)], args)
     with open(os.path.join(args.out_dir, "report_weight_cache.json"), "w") as f:
         json.dump(report, f, indent=2)
 
@@ -487,55 +512,81 @@ def run_rounding_part(args, sh):
 # -----------------------------------------------------------------------------
 # 3 and 4. full training steps, in a worker process per variant
 
-def fp8_convert(model):
-    """Convert Linear layers to Float8Linear with base_train's --fp8 filter."""
+FP8_SCOPE_MATCH = {"attention": lambda fqn: ".attn." in fqn or fqn.startswith("attn."),
+                   "shared": lambda fqn: "shared_expert" in fqn,
+                   "mlp": lambda fqn: ".mlp.c_fc" in fqn or ".mlp.c_proj" in fqn,
+                   "lm_head": lambda fqn: fqn == "lm_head"}
+
+
+def enable_fp8_experts(model):
+    """Routed experts through FP8 grouped matmuls (prototype, nanochat/fp8_experts.py)."""
+    from nanochat import fp8_experts
+    return fp8_experts.enable(model)
+
+
+def fp8_convert(model, scope="all"):
+    """Convert Linear layers to Float8Linear with base_train's --fp8 filter. scope "all" is base_train --fp8;
+    a comma list of FP8_SCOPES converts only those layers (the per-layer-type ablation)."""
     import torch.nn as nn
     from nanochat.fp8 import convert_to_float8_training
+    scopes = None if scope == "all" else scope.split(",")
     def keep(mod, fqn):
-        return (isinstance(mod, nn.Linear) and mod.in_features % 16 == 0 and mod.out_features % 16 == 0
-                and min(mod.in_features, mod.out_features) >= 128)
+        eligible = (isinstance(mod, nn.Linear) and mod.in_features % 16 == 0 and mod.out_features % 16 == 0
+                    and min(mod.in_features, mod.out_features) >= 128)
+        return eligible and (scopes is None or any(FP8_SCOPE_MATCH[x](fqn) for x in scopes))
     convert_to_float8_training(model, module_filter_fn=keep)
     return model
 
 
 def tag(variant, fp8=False, cache="off"):
-    return variant + ("_fp8" if fp8 else "") + ("" if cache == "off" else f"_cache-{cache}")
+    """Tag for the dispatch and weight-cache parts: base_train --fp8 or not, depth 16."""
+    return config_tag(config(variant, fp8="all" if fp8 else "none", cache=cache))
 
 
-def build_training(variant, device_batch_size, fp8=False, cache="off"):
+def build_training(c):
     from nanochat.common import compute_init
     from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
     from nanochat.gpt import GPT, GPTConfig
     from nanochat.tokenizer import get_tokenizer
-    *_, device = compute_init("cuda", seed=42)
+    *_, device = compute_init("cuda" if c["depth"] != 2 else "cpu", seed=42)
+    seq = SEQ_LEN.get(c["depth"], 2048)
+    cuda_sync = torch.cuda.synchronize if device.type == "cuda" else (lambda: None)
     torch._dynamo.config.capture_scalar_outputs = True
     torch._dynamo.config.recompile_limit = 16
     tokenizer = get_tokenizer()
+    variant, cache, device_batch_size = c["variant"], c["cache"], c["device_batch_size"]
     moe = {} if variant == "dense" else dict(num_experts=8, top_k=1)
     if variant != "dense":
         use(variant)
-    config = GPTConfig(sequence_len=2048, vocab_size=tokenizer.get_vocab_size(), n_layer=16, n_head=8, n_kv_head=8, n_embd=1024, **moe)
+    shape = model_shape(c["depth"])
+    gpt_config = GPTConfig(sequence_len=seq, vocab_size=tokenizer.get_vocab_size(), n_layer=shape["n_layer"],
+                           n_head=shape["n_head"], n_kv_head=shape["n_head"], n_embd=shape["n_embd"], **moe)
     with torch.device("meta"):
-        orig_model = GPT(config)
+        orig_model = GPT(gpt_config)
     orig_model.to_empty(device=device)
     orig_model.init_weights()
-    if fp8:
-        fp8_convert(orig_model)
-    if cache != "off": # same order as base_train: after FP8 conversion, before compile
+    if c["fp8"] != "none":
+        fp8_convert(orig_model, c["fp8"])
+    if c["fp8_experts"]:
+        enable_fp8_experts(orig_model)
+    if cache != "off" or c["fp8_experts"]: # same order as base_train: after FP8 conversion, before compile
         from nanochat import weight_cache
-        weight_cache.enable(orig_model, compile_refresh=cache == "compiled")
-    model = torch.compile(orig_model, dynamic=False)
+        weight_cache.enable(orig_model, compile_refresh=cache == "compiled" or c["fp8_experts"])
+    # CPU inductor crashes on whole-model FP8 graphs ("stack smashing detected", cache on or off), so CPU
+    # plumbing runs with FP8 use aot_eager. The GPU always uses inductor.
+    cpu_fp8 = device.type == "cpu" and (c["fp8"] != "none" or c["fp8_experts"])
+    model = torch.compile(orig_model, dynamic=False, backend="aot_eager" if cpu_fp8 else "inductor")
     optimizer = orig_model.setup_optimizer(unembedding_lr=0.008, embedding_lr=0.3, weight_decay=0.28) # base_train defaults
-    if cache != "off":
+    if cache != "off" or c["fp8_experts"]:
         weight_cache.refresh_after_each_step(optimizer, orig_model)
-    loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, device_batch_size, 2048, split="train", device=device)
-    accum = TOTAL_BATCH_SIZE // (device_batch_size * 2048)
+    loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, device_batch_size, seq, split="train", device=device)
+    accum = ACCUM
     state = {"batch": next(loader)}
 
     def train_step(step, split=False):
         from torch.profiler import record_function
-        sync = torch.cuda.synchronize if split else (lambda: None)
-        torch.cuda.synchronize()
+        sync = cuda_sync if split else (lambda: None)
+        cuda_sync()
         t0 = time.time()
         loss_total = torch.zeros((), device=device)
         for _ in range(accum):
@@ -557,14 +608,14 @@ def build_training(variant, device_batch_size, fp8=False, cache="off"):
             optimizer.step()
             sync()
         model.zero_grad(set_to_none=True)
-        torch.cuda.synchronize()
+        cuda_sync()
         return (time.time() - t0) * 1000, loss_total / accum # .item() later, outside the timed region
 
     return orig_model, train_step
 
 
-def worker_train_hash(variant, steps, fp8=False, cache="off"):
-    orig_model, train_step = build_training(variant, 32, fp8, cache)
+def worker_train_hash(c, steps):
+    orig_model, train_step = build_training(c)
     losses = [train_step(s)[1].item() for s in range(steps)]
     h = hashlib.sha256()
     for k, v in sorted(orig_model.state_dict().items()):
@@ -588,20 +639,23 @@ def classify_with_casts(kernel, op, dims):
     return step0_classify(kernel, op, dims)
 
 
-def worker_step(variant, device_batch_size, out_dir, profile_steps, fp8=False, cache="off"):
+def worker_step(c, out_dir, profile_steps):
     from torch.profiler import ProfilerActivity, profile
     from nanochat.flash_attention import USE_FA3
     import scripts.step0_profile as sp
-    if not USE_FA3:
+    if not USE_FA3 and c["depth"] != 2:
         sys.exit("Flash Attention 3 did not load, so timings would not describe the real training step.")
-    _, train_step = build_training(variant, device_batch_size, fp8, cache)
-    ms = [train_step(s)[0] for s in range(WARMUP_STEPS + TIMED_STEPS)][WARMUP_STEPS:]
-    result = dict(ms_per_step=statistics.median(ms), ms_min=min(ms), ms_max=max(ms))
+    _, train_step = build_training(c)
+    warmup, timed = c["warmup"], c["timed"]
+    ms = [train_step(s)[0] for s in range(warmup + timed)][warmup:]
+    result = dict(config=c, ms_per_step=statistics.median(ms), ms_min=min(ms), ms_max=max(ms),
+                  tokens_per_step=ACCUM * c["device_batch_size"] * SEQ_LEN.get(c["depth"], 2048))
     if profile_steps:
-        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True) as prof:
+        activities = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if torch.cuda.is_available() else [])
+        with profile(activities=activities, record_shapes=True) as prof:
             for i in range(PROFILED_STEPS):
-                train_step(WARMUP_STEPS + TIMED_STEPS + i, split=True)
-        path = os.path.join(out_dir, f"trace_{tag(variant, fp8, cache)}.json.gz")
+                train_step(warmup + timed + i, split=True)
+        path = os.path.join(out_dir, f"trace_{config_tag(c)}.json.gz")
         prof.export_chrome_trace(path)
         with gzip.open(path, "rt") as f:
             events = json.load(f)["traceEvents"]
@@ -609,8 +663,37 @@ def worker_step(variant, device_batch_size, out_dir, profile_steps, fp8=False, c
         table, top = sp.summarize(events, PROFILED_STEPS)
         result["kernel_ms_per_step"] = table
         result["top_kernels"] = top
-    with open(os.path.join(out_dir, f"step_{tag(variant, fp8, cache)}.json"), "w") as f:
+    with open(os.path.join(out_dir, f"step_{config_tag(c)}.json"), "w") as f:
         json.dump(result, f, indent=2)
+
+
+def run_worker(kind, c, out_dir="run_records/moe_speed", steps=3, profile=False):
+    """Run one worker in its own process (fresh compile and allocator). kind "step" returns its step_*.json,
+    "train_hash" the hash and losses it prints."""
+    cmd = [sys.executable, "-m", "scripts.moe_speed_bench", f"--worker={kind}", f"--config={json.dumps(c)}",
+           f"--out-dir={out_dir}", f"--steps={steps}"] + ([] if profile else ["--no-profile"])
+    if kind == "train_hash":
+        r = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    subprocess.run(cmd, check=True)
+    with open(os.path.join(out_dir, f"step_{config_tag(c)}.json")) as f:
+        return json.load(f)
+
+
+def time_configs(configs, args, reps=None, profile=True):
+    """Full-step timing, each config in `reps` separate processes; only the first is profiled.
+    Returns {tag: result} with ms_per_step = mean of the processes' medians and spread = max - min."""
+    reps = reps or args.reps
+    out = {}
+    for c in configs:
+        runs = [run_worker("step", dict(c, rep=r), args.out_dir, profile=profile and r == 0 and not args.no_profile)
+                for r in range(reps)]
+        res = dict(runs[0])
+        res["ms_runs"] = [x["ms_per_step"] for x in runs]
+        res["ms_per_step"] = statistics.mean(res["ms_runs"])
+        res["spread"] = max(res["ms_runs"]) - min(res["ms_runs"])
+        out[config_tag(c)] = res
+    return out
 
 
 # -----------------------------------------------------------------------------
@@ -619,20 +702,18 @@ def main():
     p = argparse.ArgumentParser(description="Speed checks for the MoE dispatch rewrite and the weight cache")
     p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding"], default="dispatch")
     p.add_argument("--smoke", action="store_true", help="tiny shapes on CPU: verify and layer timing only")
-    p.add_argument("--device-batch-size", type=int, default=32)
     p.add_argument("--out-dir", type=str, default="run_records/moe_speed")
-    p.add_argument("--worker", choices=["step", "train_hash"], help="internal")
-    p.add_argument("--variant", choices=("dense",) + VARIANTS, help="internal")
-    p.add_argument("--steps", type=int, default=3, help="internal")
+    p.add_argument("--reps", type=int, default=2, help="timing processes per configuration")
+    p.add_argument("--depth", type=int, default=16, choices=sorted(DEPTH_DEFAULTS), help="model depth for the parts that take it")
     p.add_argument("--no-profile", action="store_true")
-    p.add_argument("--fp8", action="store_true", help="internal")
-    p.add_argument("--cache-weights", choices=CACHE_MODES, default="off", help="internal")
+    p.add_argument("--worker", choices=["step", "train_hash"], help="internal")
+    p.add_argument("--config", type=str, help="internal: JSON from config()")
+    p.add_argument("--steps", type=int, default=3, help="internal")
     args = p.parse_args()
     if args.worker == "train_hash":
-        return worker_train_hash(args.variant, args.steps, args.fp8, args.cache_weights)
+        return worker_train_hash(json.loads(args.config), args.steps)
     if args.worker == "step":
-        return worker_step(args.variant, args.device_batch_size, args.out_dir, not args.no_profile and args.variant != "dense",
-                           args.fp8, args.cache_weights)
+        return worker_step(json.loads(args.config), args.out_dir, not args.no_profile)
 
     os.makedirs(args.out_dir, exist_ok=True)
     torch._dynamo.config.capture_scalar_outputs = True # as base_train
@@ -648,13 +729,7 @@ def main():
         report["verify"].update(verify_training())
     report["layer_ms"] = time_layer(sh, iters=5 if args.smoke else 50)
     if not args.smoke:
-        report["step"] = {}
-        for v in ("dense",) + VARIANTS:
-            subprocess.run([sys.executable, "-m", "scripts.moe_speed_bench", "--worker=step", f"--variant={v}",
-                            f"--device-batch-size={args.device_batch_size}", f"--out-dir={args.out_dir}"]
-                           + (["--no-profile"] if args.no_profile else []), check=True)
-            with open(os.path.join(args.out_dir, f"step_{v}.json")) as f:
-                report["step"][v] = json.load(f)
+        report["step"] = time_configs([config(v) for v in ("dense",) + VARIANTS], args)
     with open(os.path.join(args.out_dir, "report.json"), "w") as f:
         json.dump(report, f, indent=2)
 
