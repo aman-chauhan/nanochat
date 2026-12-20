@@ -83,14 +83,19 @@ Candidates with no custom kernels, each still to be measured and judged by the r
 ## How to run
 
 ```bash
-python -m scripts.moe_speed_bench                        # dispatch rewrite: verify, layer and step timing, profile (~15 min)
-python -m scripts.moe_speed_bench --part=weight-cache    # weight cache: verify, step timing in BF16 and FP8 (~45 min)
-python -m scripts.moe_speed_bench --part=rounding        # is each difference normal rounding? (~10 min)
-python -m scripts.moe_speed_bench --smoke --part=...     # tiny shapes on CPU, plumbing only
-python -m pytest tests/test_moe_permute.py tests/test_weight_cache.py tests/test_moe_speed_bench.py
+python -m scripts.moe_speed_bench                         # dispatch rewrite: verify, layer and step timing, profile (~15 min)
+python -m scripts.moe_speed_bench --part=weight-cache     # weight cache: verify, step timing in BF16 and FP8 (~45 min)
+python -m scripts.moe_speed_bench --part=rounding         # rounding and fp32 accuracy checks, every candidate (~15 min)
+python -m scripts.moe_speed_bench --part=determinism      # targeted determinism and the 50-step fast-path check (~45 min)
+python -m scripts.moe_speed_bench --part=steps            # full steps for every candidate, 2 processes each (~40 min)
+python -m scripts.moe_speed_bench --part=fp8-layers [--depth=24]   # FP8 cost per layer type (~30-40 min)
+python -m scripts.moe_speed_bench --part=fp8-experts      # FP8 routed experts, d16 and d24 (~10-25 min)
+python -m scripts.moe_speed_bench --smoke --part=...      # tiny shapes on CPU, plumbing only
+python dev/moe_trace_breakdown.py [--n-embd 1536] trace_dense.json.gz trace_exact.json.gz   # step split by kernel role
+python -m pytest tests/test_moe_permute.py tests/test_weight_cache.py tests/test_moe_speed_bench.py tests/test_fp8_experts.py
 ```
 
-Results go to `run_records/moe_speed/`. The weight cache is opt-in: `base_train --cache-weights=compiled` (or `eager`, BF16 only).
+Results go to `run_records/moe_speed/`. The weight cache is opt-in: `base_train --cache-weights=compiled` (or `eager`, BF16 only). FP8 routed experts (`nanochat/fp8_experts.py`) are bench-only. The plan for the next GPU session, and the rules its results are judged by, are in `dev/MOE_SPEED_PLAN.md`.
 
 ## Open items
 

@@ -920,6 +920,36 @@ def time_configs(configs, args, reps=None, profile=True):
 
 
 # -----------------------------------------------------------------------------
+# Part "steps" (plan B3): full training steps for every candidate, with repeats and profiles
+
+ADOPT_SAVING = 0.01 # C1 timing: a change must save at least 1% of the pinned step beyond the spread between repeats
+
+
+def run_steps_part(args, sh):
+    d = args.depth
+    cfgs = [config(v, depth=d) for v in ("dense",) + ALL_VARIANTS] + [config("exact", depth=d, cache="compiled")]
+    st = time_configs(cfgs, args)
+    with open(os.path.join(args.out_dir, f"report_steps_d{d}.json"), "w") as f:
+        json.dump({k: {kk: v[kk] for kk in ("config", "ms_per_step", "ms_runs", "spread", "tokens_per_step")} for k, v in st.items()}, f, indent=2)
+    tag_of = lambda v, cache="off": config_tag(config(v, depth=d, cache=cache))
+    dense, ref = st[tag_of("dense")], st[tag_of("reference")]
+    print(f"\nFull training steps, depth {d}, {args.reps} processes each (mean of medians, spread = max - min), "
+          f"{ref['tokens_per_step']:,} tokens per step.")
+    print(f"  C1 timing: saves at least {ADOPT_SAVING:.0%} of the pinned step beyond the larger spread.")
+    print(f"  {'version':<26}{'ms':>9}{'spread':>8}{'MoE/dense':>11}{'vs pinned':>11}   C1 timing")
+    for v, cache in [("dense", "off")] + [(v, "off") for v in ALL_VARIANTS] + [("exact", "compiled")]:
+        r = st[tag_of(v, cache)]
+        name = v + ("" if cache == "off" else f" + cache ({cache})")
+        saving = ref["ms_per_step"] - r["ms_per_step"]
+        verdict = "" if v in ("dense", "reference") else \
+            ("PASS" if saving - max(ref["spread"], r["spread"]) >= ADOPT_SAVING * ref["ms_per_step"] else "not met")
+        ratio = "" if v == "dense" else f"{r['ms_per_step'] / dense['ms_per_step']:.4f}x"
+        delta = "" if v in ("dense", "reference") else f"{-saving:+.1f}"
+        print(f"  {name:<26}{r['ms_per_step']:>9.1f}{r['spread']:>8.1f}{ratio:>11}{delta:>11}   {verdict}")
+    print(f"  Traces: {args.out_dir}/trace_*.json.gz (first process of each); split them with dev/moe_trace_breakdown.py.")
+
+
+# -----------------------------------------------------------------------------
 # Part "fp8-layers" (plan A3, B4, B5): which Linear layers does FP8 pay for, measured one type at a time
 
 FP8_ABLATION = {"dense": ("attention", "mlp", "lm_head"), "exact": ("attention", "shared", "lm_head")}
@@ -1202,7 +1232,9 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
 
 def main():
     p = argparse.ArgumentParser(description="Speed checks for the MoE dispatch rewrite and the weight cache")
-    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism", "fp8-layers", "fp8-experts"], default="dispatch")
+    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism", "steps", "fp8-layers", "fp8-experts"],
+                   default="dispatch")
+    p.add_argument("--device-batch-size", type=int, default=None, help="override the depth's default (e.g. after an out-of-memory error)")
     p.add_argument("--smoke", action="store_true", help="tiny shapes on CPU: verify and layer timing only")
     p.add_argument("--out-dir", type=str, default="run_records/moe_speed")
     p.add_argument("--reps", type=int, default=2, help="timing processes per configuration")
@@ -1221,8 +1253,10 @@ def main():
         return worker_step(json.loads(args.config), args.out_dir, not args.no_profile)
 
     os.makedirs(args.out_dir, exist_ok=True)
+    if args.device_batch_size:
+        DEPTH_DEFAULTS[args.depth]["device_batch_size"] = args.device_batch_size
     torch._dynamo.config.capture_scalar_outputs = True # as base_train
-    sh = shapes(args.smoke)
+    sh = shapes(args.smoke, args.depth)
     if not args.smoke and not torch.cuda.is_available():
         sys.exit("Needs a GPU. Use --smoke to test on CPU.")
     if args.part == "weight-cache":
@@ -1231,6 +1265,8 @@ def main():
         return run_rounding_part(args, sh)
     if args.part == "determinism":
         return run_determinism_part(args, sh)
+    if args.part == "steps":
+        return run_steps_part(args, sh)
     if args.part == "fp8-layers":
         return run_fp8_layers_part(args, sh)
     if args.part == "fp8-experts":

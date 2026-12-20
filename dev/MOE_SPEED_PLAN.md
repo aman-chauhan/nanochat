@@ -37,16 +37,20 @@ Goal: close the gaps in what the speed branch has measured, settle the bit-ident
    - the fused combine (exists; passed the rounding check)
 8. **Trace analysis:** idle gaps inside each phase, and dense vs MoE once a dense trace exists.
 
-## B. One GPU session (after LTb and the M4b checkpoint check; about 2.5 h, about $11)
+## B. One GPU session (after LTb and the M4b checkpoint check; about 3.2 h, about $14)
 
-| Order | Run | Minutes |
-|---|---|---|
-| B1 | Determinism: survey, repeatability of the pinned code, its cost; then training-level checks and the 50-step fast-path check for exact, fused, the cache and the new candidates | 30 |
-| B2 | Rounding and fp32 accuracy checks for all candidates | 15 |
-| B3 | d16 full steps, 2 processes each: dense, pinned, exact, fused, new candidates; dense and MoE traces | 35 |
-| B4 | FP8 per layer type, d16 | 20 |
-| B5 | d24: dense and MoE, BF16 and FP8, plus FP8 per layer type | 45 |
-| B6 | FP8 experts layer benchmark, d16 and d24; full d24 steps only if C3 passes | 15 |
+Re-estimated after building A: the fast-path check needs 9 runs of 50 steps, and B3 times 9 configurations twice. Commands from `/workspace/nanochat` with `moe-speed` checked out:
+
+| Order | Command (`python -m scripts.moe_speed_bench ...`) | What it does | Minutes |
+|---|---|---|---|
+| B1 | `--part=determinism` | Survey, cost, deterministic 3-step checks, 50-step fast-path check, rule C2 | 45 |
+| B2 | `--part=rounding` | Rounding and fp32 accuracy checks for every candidate and the cache; route agreement | 15 |
+| B3 | `--part=steps` | d16 full steps, 2 processes each: dense, pinned, exact, fused, top1max, router_shared, expert_loop, cache; traces | 40 |
+| B4 | `--part=fp8-layers` | FP8 per layer type, d16 | 30 |
+| B5 | `--part=fp8-layers --depth=24` | Same at d24 (dense and MoE, BF16 and FP8 baselines included) | 40 |
+| B6 | `--part=fp8-experts` | FP8 experts layer benchmark, d16 and d24; rule C3; full d24 steps only if it passes | 10-25 |
+
+If d24 runs out of memory, rerun B5 with `--device-batch-size=4`. Then `python dev/moe_trace_breakdown.py` on the dense and MoE traces from B3 (and `--n-embd 1536` for B5's).
 
 ## C. Decision rules (fixed before any B result)
 
@@ -70,5 +74,12 @@ Scaling the d16 measurement, FP8 experts might save 4-6% of the MoE step at d24,
 
 | Item | State |
 |---|---|
-| A1-A8 | In progress |
+| A1, A2: configs, depth, repeats, dense profiles | Done, `d8adb6c` |
+| A7, A5: candidates, fp32 accuracy check | Done, `29e95f8` |
+| A6: determinism and fast-path check | Done, `8ea5c77` |
+| A3: FP8 per layer type | Done, `5ac3ed6` |
+| A4: FP8 experts prototype and benchmark | Done, `697553d` |
+| A8: steps part, trace idle gaps and differences | Done (this commit) |
 | B | After LTb and the M4b checkpoint check; needs the user's go and budget |
+
+Everything in A was tested on CPU only, where FP8 matmuls are emulated and timings mean nothing. B is the first real measurement.
