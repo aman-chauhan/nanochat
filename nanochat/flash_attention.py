@@ -101,6 +101,19 @@ def _sdpa_attention(q, k, v, window_size, enable_gqa):
 
     return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=enable_gqa)
 
+# Set True for FA3's deterministic backward, if this build has it (scripts/moe_speed_bench.py --part=determinism,
+# a measuring tool; training never sets it). When False the FA3 call below is exactly as before.
+DETERMINISTIC = False
+
+
+def fa3_supports_deterministic():
+    import inspect
+    try:
+        return USE_FA3 and "deterministic" in inspect.signature(_fa3.flash_attn_func).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 # =============================================================================
 # Public API: Same interface as FA3
 # =============================================================================
@@ -117,6 +130,8 @@ def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
         Output tensor of shape (B, T, H, D)
     """
     if USE_FA3:
+        if DETERMINISTIC:
+            return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size, deterministic=True)
         return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
 
     # SDPA fallback: transpose (B, T, H, D) -> (B, H, T, D)

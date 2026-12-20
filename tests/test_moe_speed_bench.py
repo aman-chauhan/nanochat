@@ -181,3 +181,20 @@ def test_accuracy_check_catches_a_less_accurate_change_and_honors_routes():
             b.FORCED["selected"] = None
             b.use("exact")
     assert not torch.equal(base, moved)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("setuptools") is None or not _have_data(),
+                    reason="needs CPU torch.compile and a local tokenizer and data (NANOCHAT_BASE_DIR)")
+def test_determinism_part_end_to_end_on_cpu(tmp_path, monkeypatch):
+    # Depth 2 on CPU, one candidate, 3 fast-path steps: the plumbing of plan A6. CPU training repeats exactly,
+    # so the control is 0 and exact (bit-identical on CPU) must still pass.
+    import json
+    import scripts.moe_speed_bench as b
+    monkeypatch.setattr(b, "DETERMINISM_CANDIDATES", [("exact", "off")])
+    class Args:
+        out_dir, reps, no_profile, depth = str(tmp_path), 1, True, 2
+    b.run_determinism_part(Args, None, fast_steps=3)
+    r = json.loads((tmp_path / "report_determinism_d2.json").read_text())
+    assert r["det_repeatable"] and r["det"]["exact"]["identical"]
+    assert r["fast_control"]["max"]["weights"] == 0 and r["fast"]["exact"]["passed"]
+    assert set(r["cost_ms"]) == {"reference_d2", "reference_d2_det"} and isinstance(r["survey"]["warnings"], list)

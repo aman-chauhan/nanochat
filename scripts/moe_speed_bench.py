@@ -95,13 +95,15 @@ def model_shape(depth):
     return dict(n_layer=depth, n_embd=n_embd, n_head=n_embd // 128)
 
 
-def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off", rep=0, device_batch_size=None):
+def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off", rep=0, device_batch_size=None,
+           deterministic=False):
     """One training configuration for a worker. fp8: "none", "all" (base_train --fp8), or a comma list of
     FP8_SCOPES to convert only those Linear layers. rep numbers repeat processes."""
     d = DEPTH_DEFAULTS[depth]
     assert fp8 in ("none", "all") or all(x in FP8_SCOPES[2:] for x in fp8.split(",")), fp8
     return dict(variant=variant, depth=depth, fp8=fp8, fp8_experts=fp8_experts, cache=cache, rep=rep,
-                device_batch_size=device_batch_size or d["device_batch_size"], warmup=d["warmup"], timed=d["timed"])
+                device_batch_size=device_batch_size or d["device_batch_size"], warmup=d["warmup"], timed=d["timed"],
+                deterministic=deterministic)
 
 
 def config_tag(c):
@@ -117,6 +119,8 @@ def config_tag(c):
         parts.append("fp8x")
     if c["cache"] != "off":
         parts.append(f"cache-{c['cache']}")
+    if c.get("deterministic"):
+        parts.append("det")
     if c["rep"]:
         parts.append(f"rep{c['rep']}")
     return "_".join(parts)
@@ -728,11 +732,23 @@ def tag(variant, fp8=False, cache="off"):
     return config_tag(config(variant, fp8="all" if fp8 else "none", cache=cache))
 
 
+def set_deterministic():
+    """Plan A6, a measuring tool only: make the nondeterministic kernels deterministic, nothing else. warn_only
+    leaves ops without a deterministic version running (and warns), e.g. histc, whose counts are exact anyway."""
+    import nanochat.flash_attention as fa
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8") # before the first cuBLAS call
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    fa.DETERMINISTIC = fa.fa3_supports_deterministic()
+    return fa.DETERMINISTIC
+
+
 def build_training(c):
     from nanochat.common import compute_init
     from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
     from nanochat.gpt import GPT, GPTConfig
     from nanochat.tokenizer import get_tokenizer
+    if c.get("deterministic"):
+        set_deterministic()
     *_, device = compute_init("cuda" if c["depth"] != 2 else "cpu", seed=42)
     seq = SEQ_LEN.get(c["depth"], 2048)
     cuda_sync = torch.cuda.synchronize if device.type == "cuda" else (lambda: None)
@@ -799,13 +815,33 @@ def build_training(c):
     return orig_model, train_step
 
 
-def worker_train_hash(c, steps):
+SAMPLE_PER_TENSOR = 4096 # weight coordinates kept per tensor for the divergence estimate (plan A6)
+
+
+def weight_sample(model):
+    """The same pseudo-random coordinates of every parameter, whatever the run: divergence between two runs is
+    estimated on these (about 600k values at depth 16) instead of saving full weights."""
+    out = []
+    for name, p in sorted(model.named_parameters()):
+        flat = p.detach().reshape(-1)
+        gen = torch.Generator().manual_seed(int(hashlib.sha256(name.encode()).hexdigest()[:8], 16))
+        idx = torch.randint(0, flat.numel(), (min(SAMPLE_PER_TENSOR, flat.numel()),), generator=gen)
+        out.append(flat[idx.to(flat.device)].float().cpu())
+    return torch.cat(out)
+
+
+def worker_train_hash(c, steps, out_dir=None, label=None):
     orig_model, train_step = build_training(c)
     losses = [train_step(s)[1].item() for s in range(steps)]
     h = hashlib.sha256()
     for k, v in sorted(orig_model.state_dict().items()):
         h.update(k.encode()); h.update(v.detach().float().cpu().numpy().tobytes())
-    print(json.dumps(dict(losses=losses, hash=h.hexdigest())))
+    result = dict(losses=losses, hash=h.hexdigest())
+    if label:
+        path = os.path.join(out_dir, f"weights_{label}.pt")
+        torch.save(weight_sample(orig_model), path)
+        result["sample"] = path
+    print(json.dumps(result))
 
 
 from scripts.step0_profile import classify as step0_classify
@@ -852,12 +888,12 @@ def worker_step(c, out_dir, profile_steps):
         json.dump(result, f, indent=2)
 
 
-def run_worker(kind, c, out_dir="run_records/moe_speed", steps=3, profile=False):
+def run_worker(kind, c, out_dir="run_records/moe_speed", steps=3, profile=False, label=None):
     """Run one worker in its own process (fresh compile and allocator). kind "step" returns its step_*.json,
     "train_hash" the hash and losses it prints."""
     cmd = [sys.executable, "-m", "scripts.moe_speed_bench", f"--worker={kind}", f"--config={json.dumps(c)}",
-           f"--out-dir={out_dir}", f"--steps={steps}"] + ([] if profile else ["--no-profile"])
-    if kind == "train_hash":
+           f"--out-dir={out_dir}", f"--steps={steps}"] + ([] if profile else ["--no-profile"]) + ([f"--label={label}"] if label else [])
+    if kind in ("train_hash", "survey"):
         r = subprocess.run(cmd, check=True, capture_output=True, text=True)
         return json.loads(r.stdout.strip().splitlines()[-1])
     subprocess.run(cmd, check=True)
@@ -882,21 +918,107 @@ def time_configs(configs, args, reps=None, profile=True):
 
 
 # -----------------------------------------------------------------------------
+# Part "determinism" (plan A6, B1): a measuring tool, never used for training
+
+DIVERGENCE_FACTOR = 2.0 # fast path: a change may diverge from the pinned code by at most 2x the pinned code's own divergence
+FAST_PATH_STEPS = 50
+DETERMINISM_CANDIDATES = [("exact", "off"), ("fused", "off"), ("exact", "compiled")] + [(v, "off") for v in CANDIDATES]
+
+
+def worker_survey(c):
+    """Which ops have no deterministic version? Two compiled training steps with use_deterministic_algorithms in
+    warn-only mode: each such op warns. FA3 is a custom kernel torch can't see, so its support is reported apart."""
+    import warnings
+    import nanochat.flash_attention as fa
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _, train_step = build_training(dict(c, deterministic=False))
+        for s in range(2):
+            train_step(s)
+    msgs = sorted({str(w.message).split("\n")[0][:240] for w in caught if "determinis" in str(w.message).lower()})
+    print(json.dumps(dict(warnings=msgs, fa3=fa.USE_FA3, fa3_deterministic=fa.fa3_supports_deterministic())))
+
+
+def divergence(a, b):
+    """Relative weight difference on the sampled coordinates, and the largest per-step loss difference."""
+    wa, wb = torch.load(a["sample"]), torch.load(b["sample"])
+    return dict(weights=((wa - wb).norm() / wb.norm()).item(),
+                loss=max(abs(x - y) for x, y in zip(a["losses"], b["losses"])))
+
+
+def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
+    label = lambda v, cache: v + ("" if cache == "off" else f"_cache-{cache}")
+    depth = args.depth
+    rep = {"survey": run_worker("survey", config("reference", depth=depth), args.out_dir)}
+    # cost of determinism on the pinned code's step
+    t = time_configs([config("reference", depth=depth), config("reference", depth=depth, deterministic=True)], args, reps=1, profile=False)
+    rep["cost_ms"] = {k: v["ms_per_step"] for k, v in t.items()}
+    # deterministic training: is the pinned code repeatable? If so, is each change bit-identical to it?
+    det = lambda v, cache="off": run_worker("train_hash", config(v, depth=depth, cache=cache, deterministic=True), args.out_dir, steps=3)
+    loss_diff = lambda a, b: max(abs(x - y) for x, y in zip(a["losses"], b["losses"]))
+    r1, r2 = det("reference"), det("reference")
+    rep["det_repeatable"], rep["det_control_loss_diff"], rep["det"] = r1["hash"] == r2["hash"], loss_diff(r1, r2), {}
+    if rep["det_repeatable"]:
+        for v, cache in DETERMINISM_CANDIDATES:
+            r = det(v, cache)
+            rep["det"][label(v, cache)] = dict(identical=r["hash"] == r1["hash"], loss_diff=loss_diff(r, r1))
+    # fast path: the real kernels, fast_steps steps; the pinned code three times is the control
+    fast = lambda v, cache, lab: run_worker("train_hash", config(v, depth=depth, cache=cache), args.out_dir,
+                                            steps=fast_steps, label=f"{lab}_d{depth}")
+    refs = [fast("reference", "off", f"reference_{i}") for i in range(3)]
+    pairs = [divergence(refs[i], refs[j]) for i, j in ((1, 0), (2, 0), (2, 1))]
+    ctrl = {k: max(pp[k] for pp in pairs) for k in ("weights", "loss")}
+    rep["fast_steps"], rep["fast_control"], rep["fast"] = fast_steps, dict(pairs=pairs, max=ctrl), {}
+    for v, cache in DETERMINISM_CANDIDATES:
+        d = divergence(fast(v, cache, label(v, cache)), refs[0])
+        d["passed"] = d["weights"] <= DIVERGENCE_FACTOR * ctrl["weights"] and d["loss"] <= DIVERGENCE_FACTOR * ctrl["loss"]
+        rep["fast"][label(v, cache)] = d
+    with open(os.path.join(args.out_dir, f"report_determinism_d{depth}.json"), "w") as f:
+        json.dump(rep, f, indent=2)
+
+    sv = rep["survey"]
+    print(f"\nDeterminism (plan A6), depth {depth}. A measuring tool: training never uses these settings.")
+    print(f"  FA3 loaded: {sv['fa3']}; FA3 deterministic backward available: {sv['fa3_deterministic']}")
+    print(f"  Ops without a deterministic version ({len(sv['warnings'])}):" + "".join(f"\n    {w}" for w in sv["warnings"]))
+    normal, detms = rep["cost_ms"][f"reference{'' if depth == 16 else f'_d{depth}'}"], rep["cost_ms"][f"reference{'' if depth == 16 else f'_d{depth}'}_det"]
+    print(f"  Cost: pinned step {normal:.1f} ms normal, {detms:.1f} ms deterministic ({(detms / normal - 1):+.1%})")
+    print(f"  Deterministic training, 3 steps: pinned code repeatable: {rep['det_repeatable']} (loss diff {rep['det_control_loss_diff']:.1e})")
+    for n, r in rep["det"].items():
+        print(f"    {n:<22} bit-identical to the pinned code: {r['identical']} (loss diff {r['loss_diff']:.1e})")
+    c = rep["fast_control"]["max"]
+    print(f"  Fast path, {fast_steps} steps, normal kernels. Pinned code vs itself (largest of 3 pairs): weights {c['weights']:.2e}, "
+          f"loss {c['loss']:.2e}. PASS = at most {DIVERGENCE_FACTOR}x both:")
+    for n, d in rep["fast"].items():
+        print(f"    {n:<22} {'PASS' if d['passed'] else 'FAIL'}  weights {d['weights']:.2e} ({d['weights'] / max(c['weights'], 1e-30):.2f}x),"
+              f" loss {d['loss']:.2e} ({d['loss'] / max(c['loss'], 1e-30):.2f}x)")
+    print("  Rule C2: a change qualifies if bit-identical under deterministic training, or if it passes the fast path.")
+    for v, cache in DETERMINISM_CANDIDATES:
+        n = label(v, cache)
+        ok = rep["det"].get(n, {}).get("identical") or rep["fast"][n]["passed"]
+        print(f"    {n:<22} {'qualifies' if ok else 'does not qualify'}")
+
+
+# -----------------------------------------------------------------------------
 
 def main():
     p = argparse.ArgumentParser(description="Speed checks for the MoE dispatch rewrite and the weight cache")
-    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding"], default="dispatch")
+    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism"], default="dispatch")
     p.add_argument("--smoke", action="store_true", help="tiny shapes on CPU: verify and layer timing only")
     p.add_argument("--out-dir", type=str, default="run_records/moe_speed")
     p.add_argument("--reps", type=int, default=2, help="timing processes per configuration")
     p.add_argument("--depth", type=int, default=16, choices=sorted(DEPTH_DEFAULTS), help="model depth for the parts that take it")
     p.add_argument("--no-profile", action="store_true")
-    p.add_argument("--worker", choices=["step", "train_hash"], help="internal")
+    p.add_argument("--worker", choices=["step", "train_hash", "survey"], help="internal")
     p.add_argument("--config", type=str, help="internal: JSON from config()")
     p.add_argument("--steps", type=int, default=3, help="internal")
+    p.add_argument("--label", type=str, help="internal")
     args = p.parse_args()
     if args.worker == "train_hash":
-        return worker_train_hash(json.loads(args.config), args.steps)
+        return worker_train_hash(json.loads(args.config), args.steps, args.out_dir, args.label)
+    if args.worker == "survey":
+        return worker_survey(json.loads(args.config))
     if args.worker == "step":
         return worker_step(json.loads(args.config), args.out_dir, not args.no_profile)
 
@@ -909,6 +1031,8 @@ def main():
         return run_weight_cache_part(args, sh)
     if args.part == "rounding":
         return run_rounding_part(args, sh)
+    if args.part == "determinism":
+        return run_determinism_part(args, sh)
     report = {"verify": verify(sh)}
     if not args.smoke:
         report["verify"].update(verify_training())
