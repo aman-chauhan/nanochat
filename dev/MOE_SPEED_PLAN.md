@@ -79,7 +79,7 @@ Scaling the d16 measurement, FP8 experts might save 4-6% of the MoE step at d24,
 | A6: determinism and fast-path check | Done, `8ea5c77` |
 | A3: FP8 per layer type | Done, `5ac3ed6` |
 | A4: FP8 experts prototype and benchmark | Done, `697553d` |
-| A8: steps part, trace idle gaps and differences | Done (this commit) |
+| A8: steps part, trace idle gaps and differences | Done, `c2385ca` |
 | B | After LTb and the M4b checkpoint check; needs the user's go and budget |
 
 Everything in A was tested on CPU only, where FP8 matmuls are emulated and timings mean nothing. B is the first real measurement.
