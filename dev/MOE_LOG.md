@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 2: all training runs done. CORE for M4, DT and LT running since 01:01 UTC, 2026-12-20. Next: the FP8 timing check, then the Step 2 gate |
+| Current step | 2: all training runs and CORE done. FP8 timing check running since 02:22 UTC, 2026-12-20. Next: the Step 2 gate |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
-| GPU-hours used | ~47.4 when LT finished (01:01 UTC, 2026-12-20) |
+| GPU-hours used | ~48.8 when CORE finished (02:22 UTC, 2026-12-20) |
 
 ## Setup
 
@@ -95,6 +95,19 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-20: CORE done, FP8 timing check started
+
+- CORE on the final checkpoints, all 22 tasks, 01:01 to 02:22 UTC (1.34 h):
+
+| Run | CORE |
+|---|---|
+| M4 | 0.2365 |
+| DT | 0.2324 |
+| LT | 0.2211 |
+
+- Not used for any decision (Section 4). Seven identical upstream runs spanned 0.0165 (0.2512 to 0.2677). M4 vs DT (0.0041) and M4 vs LT (0.0154) are both inside that span. CORE also ranks DT above LT, the reverse of `val_bpb`.
+- FP8 timing check started 02:22 UTC: Step 0's timing flags plus `--fp8`, 100 steps each of dense, then MoE. Speed only. FA3 on.
 
 ## 2026-12-20: LT done, CORE started
 
