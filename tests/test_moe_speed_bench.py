@@ -42,3 +42,35 @@ def test_smoke_weight_cache_layers(tmp_path):
     for name in ("moe_bf16", "moe_fp8_shared", "linear_fp8"):
         assert v[f"cache_layer_{name}_identical"], name
         assert v[f"cache_layer_{name}_tensors"] > 0, name
+
+
+def test_rounding_rule_separates_rounding_from_bugs():
+    # The pass rule in --part=rounding, on synthetic tensors: a bf16 re-rounding passes, real errors fail
+    import torch
+    from scripts.moe_speed_bench import tensor_diffs, judge
+    torch.manual_seed(0)
+    cur = torch.randn(4096, 256)
+    def result(t):
+        return (t, t, {"w": t})
+    envelope = tensor_diffs(result(cur.bfloat16().float()), result(cur)) # one bf16 rounding
+    rerounded = cur.bfloat16().float()
+    assert judge(tensor_diffs(result(rerounded), result(cur)), envelope)[0]
+    assert not judge(tensor_diffs(result(cur * 1.01), result(cur)), envelope)[0]        # 1% scale error
+    bad_row = cur.clone(); bad_row[7] = -bad_row[7]                                      # one wrong row of 4096
+    assert not judge(tensor_diffs(result(bad_row), result(cur)), envelope)[0]
+    zero_env = tensor_diffs(result(cur), result(cur))                                    # envelope 0: floors apply
+    assert judge(tensor_diffs(result(rerounded), result(cur)), zero_env)[0]
+    assert not judge(tensor_diffs(result(bad_row), result(cur)), zero_env)[0]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
+def test_smoke_rounding(tmp_path):
+    import json, os, subprocess, sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    subprocess.run([sys.executable, "-m", "scripts.moe_speed_bench", "--smoke", "--part=rounding", f"--out-dir={tmp_path}"],
+                   cwd=root, env=dict(os.environ, NANOCHAT_DTYPE="bfloat16"), check=True, capture_output=True)
+    r = json.loads((tmp_path / "report_rounding.json").read_text())
+    assert r["dispatch"]["changes"]["exact"]["passed"]
+    for case in ("cache_moe_bf16", "cache_moe_fp8_shared", "cache_linear_fp8"):
+        assert all(ch["passed"] for ch in r[case]["changes"].values()), case
+    assert r["fp8_scales"]["weights"] > 64

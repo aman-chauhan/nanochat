@@ -3,6 +3,7 @@ Speed checks for this branch. Measurement only. Two parts:
 
     python -m scripts.moe_speed_bench                        # dispatch rewrite, one H100, ~15 minutes
     python -m scripts.moe_speed_bench --part=weight-cache    # once-per-step weight cache, ~45 minutes
+    python -m scripts.moe_speed_bench --part=rounding        # are their differences normal rounding? ~10 minutes
     python -m scripts.moe_speed_bench --smoke [--part=...]   # tiny shapes on CPU, tests the plumbing only
 
 Part "dispatch" (the default):
@@ -31,6 +32,23 @@ Part "weight-cache" (nanochat/weight_cache.py), dense and MoE (exact), each in b
   2. step     median ms per step for every model x precision x {off, eager, compiled}; MoE
               runs are also profiled. FP8 converts Linear layers as base_train --fp8 does, so
               routed experts stay bf16 (nanochat has no FP8 grouped matmul).
+
+Part "rounding": the two parts above check bit-identity, which is stricter than the study's rule
+(Section 9: reject any change that alters outputs beyond normal rounding). Training already runs
+compiled code, which rounds differently from eager code; that difference is the rounding the study
+has accepted all along. So for one layer, forward + backward, per tensor:
+  envelope  current code compiled vs current code eager
+  control   current code compiled twice (is compiled code deterministic?)
+  change    new code compiled vs current code compiled
+A change PASSES if, for every tensor, both hold:
+  relative difference (norm of diff / norm)  <= max(ROUNDING_FACTOR x envelope's, 2^-8, one bf16 unit roundoff)
+  largest element difference                 <= max(ROUNDING_FACTOR x envelope's, 2^-6 of the tensor's magnitude)
+The second catches a real bug confined to a few rows, which a norm would dilute. The floors matter where
+compiled and eager code happen to round identically (the envelope is then 0, as on CPU). Fixed before any
+GPU result.
+Layers: the dispatch rewrite (exact, fused) on a bf16 MoE layer; the weight cache (eager and compiled
+refresh) on a bf16 MoE layer, a MoE layer with an FP8 shared expert, and one Float8Linear. Plus a
+direct test of the FP8 suspicion: does torch.compile compute the same FP8 scale and bytes as eager?
 
 Writes run_records/moe_speed/*.json and prints a summary.
 """
@@ -318,6 +336,144 @@ def run_weight_cache_part(args, sh):
 
 
 # -----------------------------------------------------------------------------
+# Part "rounding"
+
+ROUNDING_FACTOR = 1.25 # a change may differ from current-compiled by up to 1.25x current's own compile-vs-eager difference
+REL_FLOOR = 2.0 ** -8  # one bf16 unit roundoff: about what one extra bf16 rounding of a tensor costs, in norm
+ABS_FLOOR = 2.0 ** -6  # share of the tensor's largest magnitude any single element may move
+
+
+def bf16_steps(a, b):
+    """Elementwise |a - b| in units of the bf16 spacing at max(|a|, |b|): 1.0 = one bf16 rounding step."""
+    a, b = a.float(), b.float()
+    mag = torch.maximum(a.abs(), b.abs()).clamp_min(torch.finfo(torch.bfloat16).tiny)
+    spacing = torch.exp2(torch.floor(torch.log2(mag)) - 7) # bf16 keeps 7 explicit fraction bits
+    return (a - b).abs() / spacing
+
+
+def tensor_diffs(a, b):
+    """Per named tensor (output, input grad, param grads): relative difference, max bf16 steps, share differing."""
+    named = {"output": (a[0], b[0]), "grad_input": (a[1], b[1])}
+    named.update({"grad_" + n: (a[2][n], b[2][n]) for n in a[2]}) # names already stripped of the compile prefix
+    out = {}
+    for n, (u, v) in named.items():
+        u, v = u.float(), v.float()
+        steps = bf16_steps(u, v)
+        out[n] = dict(rel=((u - v).norm() / v.norm().clamp_min(1e-30)).item(), max_steps=steps.max().item(),
+                      share_differing=(u != v).float().mean().item(), max_abs=(u - v).abs().max().item(), magnitude=v.abs().max().item())
+    return out
+
+
+def strip(r):
+    """layer_run result with the compiled-module prefix removed from param names."""
+    return (r[0], r[1], {n.removeprefix("_orig_mod."): t for n, t in r[2].items()})
+
+
+def judge(change, envelope):
+    """PASS if every tensor is within the envelope or the floors, both in norm and elementwise (see the docstring)."""
+    verdicts = {}
+    for n, c in change.items():
+        e = envelope[n]
+        ok_rel = c["rel"] <= max(ROUNDING_FACTOR * e["rel"], REL_FLOOR)
+        ok_abs = c["max_abs"] <= max(ROUNDING_FACTOR * e["max_abs"], ABS_FLOOR * c["magnitude"])
+        verdicts[n] = ok_rel and ok_abs
+    return all(verdicts.values()), verdicts
+
+
+def rounding_case(build, x, g, variants, backend="inductor"):
+    """variants: {name: setup(module) -> None}, the first being the current code. Returns envelope, control, changes."""
+    def run(setup, compiled):
+        torch._dynamo.reset()
+        m = build()
+        setup(m)
+        return strip(layer_run(torch.compile(m, dynamic=False, backend=backend) if compiled else m, x, g))
+    names = list(variants)
+    cur = variants[names[0]]
+    cur_eager, cur_comp, cur_comp2 = run(cur, False), run(cur, True), run(cur, True)
+    res = dict(envelope=tensor_diffs(cur_comp, cur_eager), control=tensor_diffs(cur_comp2, cur_comp),
+               control_identical=compare(cur_comp2, cur_comp)[0], changes={})
+    for n in names[1:]:
+        d = tensor_diffs(run(variants[n], True), cur_comp)
+        passed, per = judge(d, res["envelope"])
+        res["changes"][n] = dict(diffs=d, passed=passed, per_tensor=per)
+    return res
+
+
+def fp8_scale_check(sh, layers, n_random=64):
+    """Direct test: torch.compile(_to_fp8) vs eager _to_fp8 on the same weight. Mismatched scales or bytes would
+    explain the weight cache's FP8 difference when its refresh runs eagerly but the uncached path is compiled."""
+    from nanochat.fp8 import Float8Linear, _to_fp8
+    backend = "aot_eager" if sh["device"] == "cpu" else "inductor"
+    compiled = torch.compile(_to_fp8, dynamic=False, backend=backend)
+    weights = [m.weight.detach() for layer in layers for m in layer.modules() if isinstance(m, Float8Linear)]
+    gen = torch.Generator(device=sh["device"]).manual_seed(0)
+    weights += [torch.randn(2 * sh["n_embd"], sh["n_embd"], device=sh["device"], generator=gen) * (0.005 + 0.05 * i / n_random)
+                for i in range(n_random)]
+    scale_mismatch = byte_mismatch = 0
+    bytes_differing = []
+    for w in weights:
+        e8, einv = _to_fp8(w, torch.float8_e4m3fn)
+        c8, cinv = compiled(w, torch.float8_e4m3fn)
+        if not torch.equal(einv, cinv):
+            scale_mismatch += 1
+        diff = (e8.view(torch.uint8) != c8.view(torch.uint8)).float().mean().item()
+        if diff > 0:
+            byte_mismatch += 1
+            bytes_differing.append(diff)
+    return dict(weights=len(weights), scale_mismatch=scale_mismatch, byte_mismatch=byte_mismatch,
+                max_share_bytes_differing=max(bytes_differing, default=0.0))
+
+
+def run_rounding_part(args, sh):
+    from nanochat import weight_cache
+    from nanochat.common import COMPUTE_DTYPE
+    from nanochat.fp8 import Float8Linear
+    x = torch.randn(sh["B"], sh["S"], sh["n_embd"], device=sh["device"]).to(COMPUTE_DTYPE)
+    g = torch.randn_like(x)
+    report = {}
+    # Dispatch rewrite: the forward is a class attribute, so each variant's setup swaps it
+    report["dispatch"] = rounding_case(lambda: make_layer(sh), x, g,
+                                       {v: (lambda m, v=v: use(v)) for v in VARIANTS})
+    use("exact")
+    # Weight cache
+    def linear_fp8():
+        torch.manual_seed(0)
+        return Float8Linear.from_float(torch.nn.Linear(sh["n_embd"], 4 * sh["n_embd"], bias=False, device=sh["device"]))
+    cache_variants = {"off": lambda m: None,
+                      "eager_refresh": lambda m: weight_cache.enable(m),
+                      "compiled_refresh": lambda m: weight_cache.enable(m, compile_refresh=True)}
+    for name, build, out_dim in (("moe_bf16", lambda: make_layer(sh), sh["n_embd"]),
+                                 ("moe_fp8_shared", lambda: fp8_convert(make_layer(sh)), sh["n_embd"]),
+                                 ("linear_fp8", linear_fp8, 4 * sh["n_embd"])):
+        gg = torch.randn(sh["B"], sh["S"], out_dim, device=sh["device"]).to(COMPUTE_DTYPE)
+        # CPU inductor crashes on some FP8 graphs ("stack smashing detected"), cache on or off; the GPU uses inductor
+        backend = "aot_eager" if sh["device"] == "cpu" and "fp8" in name else "inductor"
+        report[f"cache_{name}"] = rounding_case(build, x, gg, cache_variants, backend)
+    report["fp8_scales"] = fp8_scale_check(sh, [fp8_convert(make_layer(sh)), linear_fp8()])
+    with open(os.path.join(args.out_dir, "report_rounding.json"), "w") as f:
+        json.dump(report, f, indent=2)
+
+    print(f"\nRounding check. PASS = every tensor within {ROUNDING_FACTOR}x the current code's own compiled-vs-eager difference"
+          f"\n(the envelope) or the floors: relative {REL_FLOOR:.1e} in norm, and {ABS_FLOOR:.1e} of the tensor's magnitude per element."
+          "\nRelative differences are norm(diff) / norm(current). bf16 steps are diagnostic only (inflated where values cancel).")
+    for case, r in report.items():
+        if case == "fp8_scales":
+            continue
+        print(f"\n{case}: current code compiled twice identical: {r['control_identical']}")
+        for n, ch in r["changes"].items():
+            print(f"  {n}: {'PASS' if ch['passed'] else 'FAIL'}")
+            for t, d in ch["diffs"].items():
+                e = r["envelope"][t]
+                if d["max_abs"] > 0 or not ch["per_tensor"][t]:
+                    print(f"    {t:<34} rel {d['rel']:.1e} (envelope {e['rel']:.1e})  max {d['max_steps']:.1f} bf16 steps"
+                          f"  {d['share_differing']:.2%} of elements differ  max abs {d['max_abs']:.1e} at magnitude up to {d['magnitude']:.1e}"
+                          + ("" if ch["per_tensor"][t] else "  <-- outside"))
+    f8 = report["fp8_scales"]
+    print(f"\nFP8 quantization, eager vs compiled, {f8['weights']} weights: scale differs for {f8['scale_mismatch']}, "
+          f"bytes differ for {f8['byte_mismatch']} (at most {f8['max_share_bytes_differing']:.2%} of a weight's bytes)")
+
+
+# -----------------------------------------------------------------------------
 # 3 and 4. full training steps, in a worker process per variant
 
 def fp8_convert(model):
@@ -444,7 +600,7 @@ def worker_step(variant, device_batch_size, out_dir, profile_steps, fp8=False, c
 
 def main():
     p = argparse.ArgumentParser(description="Speed checks for the MoE dispatch rewrite and the weight cache")
-    p.add_argument("--part", choices=["dispatch", "weight-cache"], default="dispatch")
+    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding"], default="dispatch")
     p.add_argument("--smoke", action="store_true", help="tiny shapes on CPU: verify and layer timing only")
     p.add_argument("--device-batch-size", type=int, default=32)
     p.add_argument("--out-dir", type=str, default="run_records/moe_speed")
@@ -468,6 +624,8 @@ def main():
         sys.exit("Needs a GPU. Use --smoke to test on CPU.")
     if args.part == "weight-cache":
         return run_weight_cache_part(args, sh)
+    if args.part == "rounding":
+        return run_rounding_part(args, sh)
     report = {"verify": verify(sh)}
     if not args.smoke:
         report["verify"].update(verify_training())
