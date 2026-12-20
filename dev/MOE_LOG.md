@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | M4b (M4 with seed 1) running since 04:28 UTC, 2026-12-20. Next: expert check on M4b, then LTb, then the decision on M4 vs LT. Step 3 waits for the user's go |
+| Current step | **Stopped on a FAIL in M4b's expert check; waiting for the user.** M4b trained cleanly (done 13:01 UTC, 2026-12-20). LTb has not started, so M4 vs LT is not decided. The GPU has been idle since 13:02 UTC. Step 3 waits for the user's go |
 | Code commit | `e451268`, frozen since D1 started |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74; stop and ask if heading past $80. Rounding check, $2 (done) |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 0.99 ($4.36). M4b and LTb: in progress, to be added when each finishes |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 0.99 ($4.36). M4b and its expert check: 8.56 ($37.58 of about $74). LTb: not started |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -75,7 +75,7 @@ The validity audit's short GPU use was not timed and is not included.
 
 **Training runs**
 
-Every finished run: one epoch, no resume, no crash, FA3 on, final `val_bpb` is the run's minimum, only the final checkpoint kept.
+Every finished run: one epoch, no resume, no crash, FA3 on, final `val_bpb` is the run's minimum, only the final checkpoint kept (M4b: all kept for now, because its expert check failed).
 
 | Run | Model | Seed | Steps | Tokens | Training time (min) | Training time (h) | Final `val_bpb` | GPU-hours | Peak (GiB) | Last expert imbalance |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -89,7 +89,7 @@ Every finished run: one epoch, no resume, no crash, FA3 on, final `val_bpb` is t
 | M4 | MoE | 42 | 14,336 | 7.52B | 491.82 | 8.20 | 0.735353 | 8.58 | 57.4 | 0.064 (14,300) |
 | DT | Dense | 42 | 16,651 | 8.73B | 490.10 | 8.17 | 0.751209 | 8.53 | 47.1 | n/a |
 | LT | Dense, depth 20 | 42 | 4,550 | 4.77B | 483.10 | 8.05 | 0.741725 | 8.26 | 40.7 | n/a |
-| M4b | MoE | 1 | 14,336 | 7.52B | | | | | | |
+| M4b | MoE | 1 | 14,336 | 7.52B | 489.89 | 8.16 | 0.735640 | 8.55 | 57.4 | 0.056 (14,300) |
 | LTb | Dense, depth 20 | 1 | 4,550 | 4.77B | | | | | | n/a |
 
 MoE slowdown in full runs (median ms per step after step 10): M1 / D1 1.15x, M2 / D2 1.15x, M4 / DT 1.16x.
@@ -106,7 +106,7 @@ MoE slowdown in full runs (median ms per step after step 10): M1 / D1 1.15x, M2 
 | M4 vs LT, equal time | 0.0064 | Clearly better at M4's training time, pending the repeat. LT trained 1.8% less time |
 | M4b vs LTb, equal time (seed 1) | | |
 | M4 vs LT, average of two seeds | | Decides "M4 beats LT" (rule fixed 04:27, 2026-12-20) |
-| M4b vs DT (extra, not a decision) | | |
+| M4b vs DT (extra, not a decision) | 0.0156 | Above the threshold, but DT has no repeat, so DT's verdict stays as it is |
 
 **CORE** (too noisy to decide anything: seven identical upstream runs spanned 0.0165): M4 0.2365, DT 0.2324, LT 0.2211.
 
@@ -129,7 +129,8 @@ Limits of the gate result:
 
 **Open items**
 
-- [ ] M4b, its expert check, and LTb; then apply the decision rule
+- [ ] User's decision after M4b's expert check FAIL (layer 1, expert 1), including what to do with its intermediate checkpoints
+- [ ] LTb (not started); then apply the decision rule
 - [ ] User's decision on Step 3
 - [ ] User's decision on adopting the dispatch rewrite or the weight cache (a new pin would be needed)
 - [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin)
@@ -538,6 +539,31 @@ Also approved: the rounding check (speed study, $2) before the repeats, and this
 - M4b started 04:28 UTC, 14,336 steps. Pin clean, GPU idle, FA3 on. Step-0 `val_bpb` 3.171513, exactly equal to M1b's.
 - Data: the shuffled order has room for both runs within one epoch. By file size, M4b needs about as many shards as M4 (169 of 300) and LTb as LT (107 of 300).
 - The rounding check ran first, 04:27 to 04:28 UTC. Its result is under Speed study.
+
+### 2026-12-20 13:03: M4b done, expert check FAIL, LTb held
+
+- M4b (seed 1, data seed 1): total training time 489.89 min (8.16 h), final `val_bpb` 0.735640 at step 14,336 (the run's minimum). Wall-clock 8.55 h (04:28 to 13:01 UTC). One epoch, no resume, no crash. Peak 58729.55 MiB (57.4 GiB). FA3 on. Median 2,046 ms per step, none above 2.35 s after step 10. Last expert imbalance 0.0559 (step 14,300).
+- M4 vs M4b: 0.735353 and 0.735640, so the seed and data order moved MoE by 0.0003 at 4x (0.0004 at 1x).
+- M4b vs DT, extra comparison only: 0.751209 - 0.735640 = 0.0156 (M4 vs DT: 0.0159). Training times 489.89 and 490.10 min.
+- Validation: 3.171513 (0), 0.910233 (1,000), 0.877231 (2,000), 0.863625 (3,000), 0.855037 (4,000), 0.848155 (5,000), 0.832388 (6,000), 0.819159 (7,000), 0.806466 (8,000), 0.793673 (9,000), 0.780625 (10,000), 0.768182 (11,000), 0.756749 (12,000), 0.746346 (13,000), 0.737775 (14,000), 0.735640 (14,336).
+
+**Expert check on M4b: FAIL.** 1 FAIL, 2 WARN. Same script and thresholds as before, 13:01 to 13:02 UTC.
+
+- **FAIL layer 1: expert 1 contributes 0.00x the layer's average expert output** (fail level 0.10). Its mean gate is 1.5e-20, so its output is multiplied by practically zero.
+- WARN layer 0: 27.8% of tokens within 0.01 of a tie (warning level 25%).
+- WARN layer 14: routed output is 0.09x the shared expert's (warning level 0.10).
+- Load CV, layer mean: validation 0.052, training sample 0.054. Worst layer 0.275 (layer 0). Load per expert 0.50x to 1.40x the mean.
+
+What the saved check output shows:
+
+- The expert still gets 15.5% of layer 1's tokens, 1.24x its fair share. Its balancing bias (+0.115) selects it when no other expert's score plus bias is higher, and the bias affects selection only, not the gate. In layer 1 those tokens get only the shared expert's output.
+- Load is therefore normal, and the logged imbalance cannot show this failure.
+- Inferred from the code, not measured: a sigmoid gate this close to zero passes almost no gradient, so the expert probably cannot recover. When it died is not known.
+- No other run has a dead expert. The weakest elsewhere: M1 0.38x, M2 0.38x, M4 0.15x (all layer 2), and M4b's next weakest 0.34x (layer 8).
+- M4b's final `val_bpb` is close to M4's, so no large cost is visible. One pair of runs cannot separate the expert's effect from seed noise.
+- Layer 15's routed / shared output is 0.18 in M4b against 0.07 in M4, and layer 14's is 0.09 against 0.28. In both runs the routed experts add little in one of the last two layers, but not in the same one.
+
+Under the rule (stop only on a FAIL), LTb was not started. All of M4b's checkpoints are kept for now, since the intermediate ones could show when the expert died.
 
 ## Speed study
 
