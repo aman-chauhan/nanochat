@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | Step 2 done. The user asked for the MoE speed bench first (2026-12-20, ~1 h, $8 budget); it is starting now. Step 3 waits for the user's separate go |
+| Current step | Step 2 and the MoE speed bench done. Waiting for the user's go before Step 3. GPU idle since 03:35 UTC, 2026-12-20 |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
-| GPU-hours used | ~49.0 (about $215 of the $265 cap; run time only, idle pod time not included) |
+| GPU-hours used | ~49.0 for Steps 0-2 (about $215 of the $265 cap), plus 0.98 for the speed bench ($4.30 of its $8). Run time only, idle pod time not included |
 
 ## Setup
 
@@ -95,6 +95,38 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-20: Speed study: MoE speed bench (separate from the study results)
+
+Branch `moe-speed` at `327cf3e`, both parts, default flags. 02:36 to 03:35 UTC, 0.98 h, about $4.30. Exit 0. Afterwards back on `small-scale-moe`, pin check clean. No study result changes. Output: `run_records/logs/speed_bench.log`, `run_records/moe_speed`.
+
+**Both parts ended with a WARNING: not bit-identical on this machine, do not adopt.** Under the Section 9 rule, neither change can be used as it stands.
+
+| Bit-identity, one layer | Identical | Max difference |
+|---|---|---|
+| Dispatch rewrite (exact), eager | Yes | 0 |
+| Dispatch rewrite (exact), compiled | **No** | 4.0 |
+| Weight cache, MoE BF16, compiled | Yes | 0 |
+| Weight cache, MoE with FP8 shared expert, compiled | **No** | 4.0 |
+| Weight cache, one FP8 linear layer, compiled | Yes | 0 |
+
+- Three-step training runs cannot settle it: the control (same code twice) also gives different weights. Loss differences were 0 for the dispatch rewrite and at most 2.9e-06 for the cache (control 0 and 9.5e-07).
+- Cause not known. The compiled layer checks have no same-code control, and the maximum is absolute, with no scale or tensor name.
+
+| Step time, median ms | Dense | MoE | Slowdown |
+|---|---|---|---|
+| Current code, BF16 | 1787.1 | 2073.6 | 1.160x |
+| Dispatch rewrite (exact), BF16 | 1787.1 | 2031.7 | 1.137x |
+| Dispatch rewrite (fused), BF16 | 1787.1 | 2028.2 | 1.135x |
+| Exact, BF16, second run | 1790.3 | 2029.0 | 1.133x |
+| Exact + cache (eager), BF16 | 1784.6 | 2017.2 | 1.130x |
+| Exact + cache (compiled), BF16 | 1779.7 | 2022.6 | 1.136x |
+| Exact, FP8 | 1653.9 | 2008.9 | 1.215x |
+| Exact + cache (eager), FP8 | 1647.2 | 1985.6 | 1.206x |
+| Exact + cache (compiled), FP8 | 1644.4 | 1982.0 | 1.205x |
+
+- The dispatch rewrite saves about 42 ms per step (2.0%), above the expected 20 ms. Sorting and recombining fell from 83.9 to 45.9 ms.
+- The cache saves 6-12 ms in BF16 and 23-27 ms on MoE in FP8. It speeds up dense by 6-11 ms too, so the BF16 slowdown barely moves.
 
 ## 2026-12-20: Step 2 gate
 
