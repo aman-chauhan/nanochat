@@ -132,9 +132,9 @@ Limits of the gate result:
 - [ ] M4b, its expert check, and LTb; then apply the decision rule
 - [ ] User's decision on Step 3
 - [ ] User's decision on adopting the dispatch rewrite or the weight cache (a new pin would be needed)
-- [ ] Section 9's wording: the proposal file still says "bit-identical"; the user's rule is "beyond normal rounding" (see Corrections)
 - [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin)
 - [ ] Exact resume: save the packing buffer in checkpoints (after the study)
+- [x] Section 9's wording in the proposal: back to "beyond normal rounding" (see Corrections)
 - [x] Download 300 shards and retrain the tokenizer
 - [x] Rerun `scripts/step0_check.py` with Flash Attention 3 and fill the Step 0 table
 - [x] Write and run the GPU profile (measurement only)
@@ -543,7 +543,7 @@ Also approved: the rounding check (speed study, $2) before the repeats, and this
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 0.99 h, $4.36.
 
-**Rule.** Reject any change that alters model outputs beyond normal rounding (the user's statement of Section 9). Bit-identity is sufficient but not required. Any change to code that dense also runs applies to dense too, and needs a new pin before Step 3.
+**Rule.** Reject any change that alters model outputs beyond normal rounding (Section 9). Bit-identity is sufficient but not required. Any change to code that dense also runs applies to dense too, and needs a new pin before Step 3.
 
 **Where it stands.** The dispatch rewrite and the weight cache both pass the rounding check. Neither is adopted; that is the user's decision. The rewrite saves about 42 ms per MoE step (2.0%), taking the slowdown from 1.160x to 1.137x. The cache barely moves the BF16 slowdown.
 
@@ -621,7 +621,7 @@ Made 2026-12-20 in the rewrite of this log, after checking it against the raw lo
 | 1 | GPU-hours, Steps 0-2 | ~49.0, about $215 | ~46.5, $204 | The running total rose from 3.2 to 7.6 after M1, a 2.17 h run, which fits M1 being counted twice. Every later total carried that, plus rounding. Recomputed from start and end times |
 | 2 | M4's three slow steps | Cause unknown | Likely data loading | They line up with the move from shard 70 to 71 in the `pq` and `rg` fields. Step 6,048 is logged on shard 70's last row group, and 6,049 is the first on shard 71 |
 | 3 | Value of LT's missing 1.8% | About 0.0016 | About 0.0005, upper bound 0.0016 (estimates) | 0.0016 used LT's last 550 steps, at the end of the learning-rate decay, where loss drops fastest. A longer run would stretch the whole schedule |
-| 4 | Speed bench verdict | Not bit-identical, so neither change can be used under Section 9 | Not yet shown by the bench; both pass the rounding check | The user's rule rejects changes beyond normal rounding. The proposal said that originally; its text was changed to "bit-identical" on 2026-12-18 with the user's agreement, and the file still says so |
+| 4 | Speed bench verdict | Not bit-identical, so neither change can be used under Section 9 | Not yet shown by the bench; both pass the rounding check | The user's rule rejects changes beyond normal rounding. The proposal said that originally; its text was changed to "bit-identical" on 2026-12-18 with the user's agreement, and changed back on 2026-12-20, also with the user's agreement |
 | 5 | Speed bench mismatch | Cause not known, no same-code control | Comes from the changes, at rounding level | The rounding check has the control, and it is identical |
 | 6 | D1T length formula | Gives 4,129 with rounding | Gives 4,128.4, so 4,128 | Arithmetic. The run used 4,128, so nothing else changes |
 | 7 | M1 median step time | 2,046 ms | 2,044 ms | Raw log, median after step 10 (2,043.7). Slowdown still 1.15x |
