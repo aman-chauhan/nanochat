@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | LTb (LT with seed 1) running since 15:04 UTC, 2026-12-20, approved by the user after M4b's expert check FAIL. Next: the decision on M4 vs LT. Step 3 waits for the user's go |
+| Current step | M4 vs LT decided: "M4 beats LT" stands (average margin 0.0064 over two seeds). Next, approved: M4b checkpoint check, then speed bench session B. Step 3 waits for the user's go |
 | Code commit | `e451268`, frozen since D1 started |
-| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74; stop and ask if heading past $80. Rounding check, $2 (done) |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 0.99 ($4.36). M4b and its expert check: 8.56 ($37.58 of about $74). LTb: in progress, to be added when it finishes |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 0.99 ($4.36). M4b and its expert check 8.56, LTb 8.25: 16.81 ($73.78 of about $74) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -90,7 +90,7 @@ Every finished run: one epoch, no resume, no crash, FA3 on, final `val_bpb` is t
 | DT | Dense | 42 | 16,651 | 8.73B | 490.10 | 8.17 | 0.751209 | 8.53 | 47.1 | n/a |
 | LT | Dense, depth 20 | 42 | 4,550 | 4.77B | 483.10 | 8.05 | 0.741725 | 8.26 | 40.7 | n/a |
 | M4b | MoE | 1 | 14,336 | 7.52B | 489.89 | 8.16 | 0.735640 | 8.55 | 57.4 | 0.056 (14,300) |
-| LTb | Dense, depth 20 | 1 | 4,550 | 4.77B | | | | | | n/a |
+| LTb | Dense, depth 20 | 1 | 4,550 | 4.77B | 482.19 | 8.04 | 0.742129 | 8.25 | 40.7 | n/a |
 
 MoE slowdown in full runs (median ms per step after step 10): M1 / D1 1.15x, M2 / D2 1.15x, M4 / DT 1.16x.
 
@@ -103,9 +103,9 @@ MoE slowdown in full runs (median ms per step after step 10): M1 / D1 1.15x, M2 
 | M2 vs D2, equal tokens (2x) | 0.0171 | Clearly better. This is the result the Step 1 rule uses |
 | M1 vs D1T, equal time | 0.0082 | Clearly better at M1's training time. Added after seeing M1. D1T trained 0.1% less time |
 | M4 vs DT, equal time | 0.0159 | Clearly better at M4's training time. The primary comparison. DT trained 0.35% less time |
-| M4 vs LT, equal time | 0.0064 | Clearly better at M4's training time, pending the repeat. LT trained 1.8% less time |
-| M4b vs LTb, equal time (seed 1) | | |
-| M4 vs LT, average of two seeds | | Decides "M4 beats LT" (rule fixed 04:27, 2026-12-20) |
+| M4 vs LT, equal time | 0.0064 | Clearly better at M4's training time. LT trained 1.8% less time |
+| M4b vs LTb, equal time (seed 1) | 0.0065 | Clearly better at M4b's training time. LTb trained 1.6% less time |
+| M4 vs LT, average of two seeds | 0.0064 | **"M4 beats LT" stands** (rule fixed 04:27, 2026-12-20). The margin moved by 0.0001 between seeds |
 | M4b vs DT (extra, not a decision) | 0.0156 | Above the threshold, but DT has no repeat, so DT's verdict stays as it is |
 
 **CORE** (too noisy to decide anything: seven identical upstream runs spanned 0.0165): M4 0.2365, DT 0.2324, LT 0.2211.
@@ -115,11 +115,11 @@ MoE slowdown in full runs (median ms per step after step 10): M1 / D1 1.15x, M2 
 - Both margins at M4's training time are above the 0.002 threshold, which was set before training and kept after the 1x repeat pair.
 - **Section 7: M4 beats both DT and LT, so the action is "Go to Step 3".** This also meets the proposal's definition of "MoE works" at depth 16, provisional until Step 4.
 - The learning gain G is above 1.16x at this length (DT / M4 tokens, 16,651 / 14,336).
-- User's decision so far: speed bench first, then repeats of M4 and LT with seed 1. **Step 3 is not approved.** The repeat can turn "M4 beats LT" into a tie; the rule is in the 04:27, 2026-12-20 history entry.
+- User's decision so far: speed bench first, then repeats of M4 and LT with seed 1. **Step 3 is not approved.** The repeat confirmed "M4 beats LT": average margin 0.0064 over two seeds, under the rule in the 04:27, 2026-12-20 history entry.
 
 Limits of the gate result:
 
-- One pair per comparison at this length. The only noise estimate is at 1x (the gap moved by 0.0012). M4b and LTb address this for M4 vs LT; DT has no repeat.
+- One pair per comparison at this length. The only noise estimate is at 1x (the gap moved by 0.0012). M4b and LTb add a 4x noise sample for M4 vs LT (the margin moved by 0.0001); DT has no repeat.
 - LT trained 1.8% less time than M4. Estimated effect: log2(491.82 / 483.10) x 0.0180 per doubling (dense, D2 to DT) = about 0.0005. Upper bound, from LT's rate of improvement over its last 550 steps: 0.0016. Both are estimates, and both are below the 0.0064 margin.
 - M4 had three slow steps: 6,048, 6,056 and 6,071 took 6.3, 12.8 and 12.0 s against a median of 2.05 s. They added about 25 s (0.09%) to its training time, which also set DT's and LT's lengths, so those runs got slightly more time, not less. Likely cause: data loading. Step 6,048 is the last step logged on shard 70 (row group 81) and 6,049, also slow at 2.5 s, is the first on shard 71; 6,056 and 6,071 are at row groups 7 and 21 of shard 71. DT later read the same part of shard 71 with no step above 1.78 s, which points to a passing storage delay, not the data itself. Not proven.
 - Weight decay, upstream tuning and FP8: see Known limits.
@@ -129,7 +129,7 @@ Limits of the gate result:
 
 **Open items**
 
-- [ ] LTb (running); then apply the decision rule
+- [x] LTb, and the decision rule for M4 vs LT: "M4 beats LT" stands
 - [ ] User's decision on M4b's intermediate checkpoints: use them to find when layer 1's expert 1 died, or delete them
 - [x] User's decision after M4b's expert check FAIL: keep M4b as it is and run LTb
 - [ ] User's decision on Step 3
@@ -571,6 +571,20 @@ Under the rule (stop only on a FAIL), LTb was not started. All of M4b's checkpoi
 - After the FAIL, the user approved starting LTb with the planned command. M4b stays as a valid result, and the decision rule is unchanged. LTb is dense, so the failure cannot affect it. M4b's intermediate checkpoints are held until the user decides on them.
 - LTb started 15:04 UTC, 4,550 steps. Pin clean, GPU idle, FA3 on, data seed 1. Step-0 `val_bpb` 3.171034; there is no earlier seed-1 value at depth 20 to compare it with (3.171300 with seed 42).
 - The GPU was idle from 13:02 to 15:04 UTC.
+
+### 2026-12-20 23:20: LTb done, M4 vs LT decided
+
+- LTb (dense, depth 20, seed 1, data seed 1): total training time 482.19 min (8.04 h), final `val_bpb` 0.742129 at step 4,550 (the run's minimum). 4.77B tokens. Wall-clock 8.25 h (15:04 to 23:19 UTC). One epoch, no resume, no crash. Peak 41662.39 MiB (40.7 GiB). FA3 on. Median 6,365 ms per step, none above 6.8 s after step 10.
+- Validation: 3.171034 (0), 0.864637 (1,000), 0.820401 (2,000), 0.782150 (3,000), 0.752765 (4,000), 0.742129 (4,550). LT at the same steps: 0.862565, 0.819619, 0.781497, 0.752263, 0.741725.
+- Checkpoints: 2,000 and 4,000 deleted; final kept.
+
+**Decision (rule fixed 04:27, 2026-12-20)**
+
+- M4b vs LTb: margin 0.742129 - 0.735640 = 0.0065. M4 vs LT: 0.0064.
+- Average of the two margins: 0.0064, above 0.002. **"M4 beats LT" stands.** With M4 vs DT (0.0159), Section 7's action stays "Go to Step 3". Step 3 still needs the user's go.
+- Noise at 4x: between seeds, MoE moved by 0.0003 (M4 0.735353, M4b 0.735640) and the larger dense model by 0.0004 (LT 0.741725, LTb 0.742129). The M4-LT margin moved by 0.0001, well under 0.002, so the threshold is not called into question.
+- Time match: LTb trained 482.19 min, 1.6% less than M4b's 489.89 (within 5%). Its steps ran at about 6.36 s, against the 6.50 s that set its length, as with LT.
+- M4b and LTb together: 16.81 GPU-hours ($73.78), within the approved $74. The GPU was also idle from 13:02 to 15:04 UTC, which is not counted.
 
 ## Speed study
 
