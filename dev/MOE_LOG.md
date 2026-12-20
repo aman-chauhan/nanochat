@@ -6,9 +6,9 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | Step 2 and the MoE speed bench done. Waiting for the user's go before Step 3. GPU idle since 03:35 UTC, 2026-12-20 |
+| Current step | Approved repeats with seed 1: rounding check (speed study) first, then M4b, then LTb. Step 3 waits for the user's go |
 | Code commit | `e451268` (frozen when D1 starts) |
-| Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). Repeats M4b and LTb plus M4b's expert check, about $74; stop and ask if heading past $80. Rounding check, $2 (speed study) |
 | GPU-hours used | ~49.0 for Steps 0-2 (about $215 of the $265 cap), plus 0.98 for the speed bench ($4.30 of its $8). Run time only, idle pod time not included |
 
 ## Setup
@@ -95,6 +95,21 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-20: Repeats of M4 and LT approved, decision rule fixed
+
+Recorded 04:27 UTC, 2026-12-20, before either run started.
+
+- The user approved repeating M4 and LT with seed 1 on this pod, on the pinned code (`e451268`), one GPU, about $74. Stop and ask if heading past $80.
+- M4b: M4's command plus `--seed=1 --data-seed=1`, 14,336 steps. LTb: LT's command plus the same flags, 4,550 steps. Step counts stay as they are, whatever the new step times.
+- M4b's step-0 `val_bpb` must equal M1b's 3.171513 exactly; if not, stop. Expert check on M4b; stop only on a FAIL. No CORE for the repeats.
+
+**Decision rule**
+
+- M4 vs LT: average the two margins, (LT - M4) and (LTb - M4b). An average of 0.002 or more: "M4 beats LT" stands. Below 0.002: a tie under Section 7, and the action becomes "Beats DT but not LT: pause for a fresh decision".
+- M4b vs DT is an extra comparison only. DT has no repeat, so its verdict stays as it is.
+- Noise at 4x: report how far each model moved between seeds, and how far the M4-LT margin moved. If the margin moved by more than 0.002, flag it to the user before anything else.
+- Time match: report LTb's training time against M4b's; flag a difference above 5%.
 
 ## 2026-12-20: Speed study: MoE speed bench (separate from the study results)
 
