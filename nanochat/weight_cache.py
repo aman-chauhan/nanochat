@@ -1,5 +1,5 @@
 """
-Once-per-step weight conversions. Opt-in: base_train --cache-weights=eager|compiled.
+Once-per-step weight conversions. Opt-in: base_train --cache-weights=compiled (or eager, BF16 only).
 
 Master weights are fp32 and change only in optimizer.step(), but a training step runs
 grad_accum_steps forward/backward passes, and every pass converts every weight again:
@@ -14,9 +14,16 @@ them. Activations still convert every micro-step: they change every micro-step.
 Exact. Each cached tensor comes from the same conversion applied to the same weights,
 and each cached op's backward returns what the uncached op's backward returns: a cast's
 gradient is the incoming gradient cast back to fp32, and the FP8 weight gradient never
-used the quantized weight. So training is bit-identical with the cache on or off.
-tests/test_weight_cache.py checks this on CPU; scripts/moe_speed_bench.py --part=weight-cache
-checks it on the GPU, where compiled rounding could in principle differ.
+used the quantized weight. So training is bit-identical with the cache on or off, provided
+the refresh runs the way the model runs (next paragraph). tests/test_weight_cache.py checks this
+on CPU; scripts/moe_speed_bench.py --part=weight-cache and --part=rounding check it on the GPU.
+
+Refresh the way the model runs. torch.compile can compute an FP8 scale one bit differently
+from eager code: on an H100, 10 of 67 test weights, with identical quantized bytes. The scale
+feeds the FP8 matmul, so an eager refresh under a compiled model shifts a few outputs slightly
+(within normal rounding per --part=rounding, but not bit-identical), and so would a compiled
+refresh under an eager model. base_train compiles the model, so it refuses --cache-weights=eager
+with --fp8. BF16 casts round the same either way, so eager refresh is exact for them.
 
 Not saved. The buffers are non-persistent, so checkpoints are unchanged, and enable()
 rebuilds the cache from whatever weights the model holds.

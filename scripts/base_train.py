@@ -48,7 +48,7 @@ parser.add_argument("--data-seed", type=int, default=-1, help="shuffle the order
 # FP8 training
 parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU and torchao)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
-parser.add_argument("--cache-weights", type=str, default="off", choices=["off", "eager", "compiled"], help="convert weights (bf16 casts, FP8 quantization) once per optimizer step instead of every micro-step. Bit-identical; eager or compiled is how the refresh runs. See nanochat/weight_cache.py")
+parser.add_argument("--cache-weights", type=str, default="off", choices=["off", "eager", "compiled"], help="convert weights (bf16 casts, FP8 quantization) once per optimizer step instead of every micro-step. Bit-identical when the refresh is compiled like the model; eager refresh is BF16-only. See nanochat/weight_cache.py")
 # Model architecture
 parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
 parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
@@ -87,6 +87,9 @@ parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
+if args.fp8 and args.cache_weights == "eager":
+    # The model is compiled, and torch.compile can round an FP8 scale differently from eager code
+    parser.error("--cache-weights=eager is BF16-only; with --fp8 use --cache-weights=compiled (see nanochat/weight_cache.py)")
 assert args.moe_last_n == -1 or 1 <= args.moe_last_n <= args.depth, f"--moe-last-n must be -1 or between 1 and --depth ({args.depth})"
 assert args.moe_last_n == -1 or args.num_experts > 0, "--moe-last-n needs --num-experts > 0"
 assert args.data_seed >= -1, "--data-seed must be -1 (default order) or >= 0"
