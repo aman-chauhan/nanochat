@@ -198,3 +198,23 @@ def test_determinism_part_end_to_end_on_cpu(tmp_path, monkeypatch):
     assert r["det_repeatable"] and r["det"]["exact"]["identical"]
     assert r["fast_control"]["max"]["weights"] == 0 and r["fast"]["exact"]["passed"]
     assert set(r["cost_ms"]) == {"reference_d2", "reference_d2_det"} and isinstance(r["survey"]["warnings"], list)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
+def test_smoke_fp8_experts_part(tmp_path):
+    # Plan A4 plumbing on CPU (emulated FP8): both alignments run, errors stay within the Float8Linear bar
+    import json, os, subprocess, sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    subprocess.run([sys.executable, "-m", "scripts.moe_speed_bench", "--smoke", "--part=fp8-experts", f"--out-dir={tmp_path}"],
+                   cwd=root, env=dict(os.environ, NANOCHAT_DTYPE="bfloat16"), check=True, capture_output=True)
+    r = json.loads((tmp_path / "report_fp8_experts.json").read_text())["d16"]
+    assert "ms" in r["fp8_align0"] and "ms" in r["fp8_align16"] and r["accuracy_pass"]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("setuptools") is None or not _have_data(),
+                    reason="needs CPU torch.compile and a local tokenizer and data (NANOCHAT_BASE_DIR)")
+def test_training_with_fp8_experts_on_cpu(tmp_path):
+    import math
+    from scripts.moe_speed_bench import config, run_worker
+    r = run_worker("train_hash", config("exact", depth=2, fp8_experts=True), str(tmp_path), steps=2)
+    assert len(r["losses"]) == 2 and all(math.isfinite(l) for l in r["losses"])

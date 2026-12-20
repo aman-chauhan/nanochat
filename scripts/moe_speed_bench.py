@@ -772,7 +772,9 @@ def build_training(c):
         enable_fp8_experts(orig_model)
     if cache != "off" or c["fp8_experts"]: # same order as base_train: after FP8 conversion, before compile
         from nanochat import weight_cache
-        weight_cache.enable(orig_model, compile_refresh=cache == "compiled" or c["fp8_experts"])
+        # FP8 experts quantize their weights only in the refresh, so compiling it is for speed (CPU: eager, as
+        # CPU inductor crashes on FP8 graphs)
+        weight_cache.enable(orig_model, compile_refresh=cache == "compiled" or (c["fp8_experts"] and device.type == "cuda"))
     # CPU inductor crashes on whole-model FP8 graphs ("stack smashing detected", cache on or off), so CPU
     # plumbing runs with FP8 use aot_eager. The GPU always uses inductor.
     cpu_fp8 = device.type == "cpu" and (c["fp8"] != "none" or c["fp8_experts"])
@@ -945,6 +947,175 @@ def run_fp8_layers_part(args, sh):
 
 
 # -----------------------------------------------------------------------------
+# Part "fp8-experts" (plan A4, B6): are FP8 routed experts worth building into training?
+
+FP8X_SAVING = 0.03   # C3: at depth 24, at least 3% of the MoE step (FP8 Linear layers on) after quantization costs
+FP8X_ACCURACY = 1.0  # C3: every tensor's error against fp32 no larger than a Float8Linear pair's on the same shapes
+
+
+def expert_block(sh, seed=0):
+    """One layer's experts at training shapes: expert-sorted tokens with the mild imbalance trained routers show."""
+    from nanochat.moe import ExpertGroup
+    T, D = sh["B"] * sh["S"], sh["n_embd"]
+    H = round(4 * D / 2 / 128) * 128 # iso-FLOP expert hidden, top-1 plus the shared expert
+    gen = torch.Generator().manual_seed(seed)
+    probs = torch.softmax(torch.randn(8, generator=gen) * 0.1, 0)
+    counts = torch.bincount(torch.multinomial(probs, T, replacement=True, generator=gen), minlength=8).float()
+    torch.manual_seed(seed)
+    def make():
+        torch.manual_seed(seed)
+        m = ExpertGroup(D, H, 8).to(sh["device"])
+        torch.nn.init.normal_(m.w_up, std=0.02)
+        torch.nn.init.normal_(m.w_down, std=0.02)
+        return m
+    x = torch.randn(T, D, generator=gen).to(sh["device"]).bfloat16()
+    go = torch.randn(T, D, generator=gen).to(sh["device"]).bfloat16()
+    return make, x, go, counts.to(sh["device"]), H
+
+
+def median_ms(fn, iters):
+    for _ in range(3):
+        fn()
+    if torch.cuda.is_available():
+        times = []
+        for _ in range(iters):
+            a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            a.record(); fn(); b.record(); torch.cuda.synchronize()
+            times.append(a.elapsed_time(b))
+        return statistics.median(times)
+    t = time.time()
+    for _ in range(iters):
+        fn()
+    return (time.time() - t) * 1000 / iters
+
+
+def experts_run(m, x, go, counts, compiled, backend="inductor"):
+    """Forward and backward of an expert block; returns (step fn, result fn) for timing and for errors."""
+    f = (lambda x: m(x, counts))
+    if compiled:
+        f = torch.compile(f, dynamic=False, backend=backend)
+    def once():
+        xx = x.detach().requires_grad_(True)
+        m.zero_grad(set_to_none=True)
+        out = f(xx)
+        out.backward(go)
+        return out.detach(), xx.grad, m.w_up.grad.clone(), m.w_down.grad.clone()
+    return once
+
+
+def fp8_experts_case(sh, iters):
+    from nanochat import fp8_experts, weight_cache
+    from nanochat.moe import SharedExpert
+    make, x, go, counts, H = expert_block(sh)
+    cpu = sh["device"] == "cpu"
+    backend_fp8 = "aot_eager" if cpu else "inductor"
+    names = ("output", "grad_input", "grad_w_up", "grad_w_down")
+    out = dict(tokens=x.shape[0], hidden=H)
+    # fp32 truth: per-expert loop, TF32 off
+    prev = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        m = make()
+        m.forward = lambda xx, n: run_experts_for_loop(m.w_up, m.w_down, xx, n)
+        truth = experts_run(m, x.float(), go.float(), counts, False)()
+    finally:
+        torch.set_float32_matmul_precision(prev)
+    err = lambda r: {n: ((a.float() - t.float()).norm() / t.float().norm()).item() for n, a, t in zip(names, r, truth)}
+    # BF16, the pinned path
+    m = make()
+    torch._dynamo.reset()
+    run = experts_run(m, x, go, counts, True)
+    out["bf16_ms"], out["bf16_error"] = median_ms(run, iters), err(run())
+    # FP8 experts, groups unaligned then aligned to 16 rows
+    for align in (None, 16):
+        key = f"fp8_align{align or 0}"
+        fp8_experts.ALIGN = align
+        try:
+            m = make()
+            fp8_experts.enable(m)
+            weight_cache.enable(m, compile_refresh=not cpu)
+            torch._dynamo.reset()
+            run = experts_run(m, x, go, counts, True, backend_fp8)
+            out[key] = dict(ms=median_ms(run, iters), error=err(run()),
+                            refresh_ms=median_ms(lambda: weight_cache.refresh(m), iters))
+        except RuntimeError as e: # e.g. the kernel wanting aligned groups
+            out[key] = dict(failed=str(e).split("\n")[0][:200])
+        finally:
+            fp8_experts.ALIGN = None
+    # the accuracy bar: a Float8Linear pair (the shared expert, tensorwise, as base_train --fp8) on the same tokens
+    torch.manual_seed(0)
+    se = SharedExpert(x.shape[1], H).to(sh["device"])
+    torch.nn.init.normal_(se.w_up.weight, std=0.02); torch.nn.init.normal_(se.w_down.weight, std=0.02)
+    def run_se(module, xx, g):
+        xx = xx.detach().requires_grad_(True)
+        module.zero_grad(set_to_none=True)
+        o = module(xx); o.backward(g)
+        return o.detach(), xx.grad, module.w_up.weight.grad.clone(), module.w_down.weight.grad.clone()
+    prev = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        se_truth = run_se(se, x.float(), go.float())
+    finally:
+        torch.set_float32_matmul_precision(prev)
+    fp8_convert(se)
+    torch._dynamo.reset()
+    se_c = torch.compile(se, dynamic=False, backend=backend_fp8)
+    se_r = run_se(se_c, x, go)
+    out["float8linear_error"] = {n: ((a.float() - t.float()).norm() / t.float().norm()).item() for n, a, t in zip(names, se_r, se_truth)}
+    return out
+
+
+def run_fp8_experts_part(args, sh):
+    report = {}
+    depths = (sh["depth"],) if args.smoke else (16, 24)
+    for d in depths:
+        shp = sh if args.smoke else shapes(False, d)
+        r = fp8_experts_case(shp, iters=2 if args.smoke else 20)
+        best = min((k for k in ("fp8_align0", "fp8_align16") if "ms" in r[k]), key=lambda k: r[k]["ms"], default=None)
+        r["best"] = best
+        if best:
+            per_layer = r["bf16_ms"] - r[best]["ms"]
+            r["predicted_saving_ms_per_step"] = per_layer * shp["n_layer"] * ACCUM - r[best]["refresh_ms"] * shp["n_layer"]
+            r["accuracy_pass"] = all(r[best]["error"][n] <= FP8X_ACCURACY * r["float8linear_error"][n] for n in r["float8linear_error"])
+            ref = os.path.join(args.out_dir, f"report_fp8_layers_d{d}.json")
+            if os.path.exists(ref):
+                with open(ref) as f:
+                    layers = json.load(f)
+                moe_fp8 = layers[config_tag(config("exact", depth=d, fp8="all"))]["ms_per_step"]
+                r["moe_fp8_step_ms"], r["predicted_fraction"] = moe_fp8, r["predicted_saving_ms_per_step"] / moe_fp8
+        report[f"d{d}"] = r
+    d24 = report.get("d24", {})
+    report["c3_pass"] = bool(d24.get("accuracy_pass") and d24.get("predicted_fraction", 0) >= FP8X_SAVING)
+    if report["c3_pass"] and not args.smoke:
+        st = time_configs([config("exact", depth=24, fp8="all"), config("exact", depth=24, fp8="all", fp8_experts=True)], args)
+        report["d24_full_steps"] = {k: v["ms_per_step"] for k, v in st.items()}
+    with open(os.path.join(args.out_dir, "report_fp8_experts.json"), "w") as f:
+        json.dump(report, f, indent=2)
+
+    print("\nFP8 routed experts (plan A4). Expert block of one layer, compiled forward + backward, one micro-step:")
+    for d in depths:
+        r = report[f"d{d}"]
+        print(f"  depth {d}: {r['tokens']:,} tokens, expert hidden {r['hidden']}")
+        print(f"    BF16 (pinned)       {r['bf16_ms']:8.3f} ms   error {max(r['bf16_error'].values()):.1e}")
+        for k in ("fp8_align0", "fp8_align16"):
+            v = r[k]
+            if "ms" in v:
+                print(f"    FP8, align {k[9:]:<3}     {v['ms']:8.3f} ms   error {max(v['error'].values()):.1e}   refresh {v['refresh_ms']:.3f} ms per step")
+            else:
+                print(f"    FP8, align {k[9:]:<3}     failed: {v['failed']}")
+        print(f"    Float8Linear pair errors (the bar): " + ", ".join(f"{n} {e:.1e}" for n, e in r["float8linear_error"].items()))
+        if r.get("best"):
+            print(f"    Accuracy vs the bar: {'PASS' if r['accuracy_pass'] else 'FAIL'}  ("
+                  + ", ".join(f"{n} {r[r['best']]['error'][n] / r['float8linear_error'][n]:.2f}x" for n in r["float8linear_error"]) + ")")
+            frac = f", {r['predicted_fraction']:.1%} of the {r['moe_fp8_step_ms']:.0f} ms MoE FP8 step" if "predicted_fraction" in r else \
+                   " (run --part=fp8-layers at this depth first for the fraction)"
+            print(f"    Predicted saving: {r['predicted_saving_ms_per_step']:+.1f} ms per step{frac}")
+    print(f"  Rule C3 (depth 24: saving at least {FP8X_SAVING:.0%} and accuracy PASS): {'PASS' if report['c3_pass'] else 'not met'}")
+    if "d24_full_steps" in report:
+        print("  Full depth-24 steps, MoE with FP8 Linear layers: " + ", ".join(f"{k} {v:.1f} ms" for k, v in report["d24_full_steps"].items()))
+
+
+# -----------------------------------------------------------------------------
 # Part "determinism" (plan A6, B1): a measuring tool, never used for training
 
 DIVERGENCE_FACTOR = 2.0 # fast path: a change may diverge from the pinned code by at most 2x the pinned code's own divergence
@@ -1031,7 +1202,7 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
 
 def main():
     p = argparse.ArgumentParser(description="Speed checks for the MoE dispatch rewrite and the weight cache")
-    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism", "fp8-layers"], default="dispatch")
+    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism", "fp8-layers", "fp8-experts"], default="dispatch")
     p.add_argument("--smoke", action="store_true", help="tiny shapes on CPU: verify and layer timing only")
     p.add_argument("--out-dir", type=str, default="run_records/moe_speed")
     p.add_argument("--reps", type=int, default=2, help="timing processes per configuration")
@@ -1062,6 +1233,8 @@ def main():
         return run_determinism_part(args, sh)
     if args.part == "fp8-layers":
         return run_fp8_layers_part(args, sh)
+    if args.part == "fp8-experts":
+        return run_fp8_experts_part(args, sh)
     report = {"verify": verify(sh)}
     if not args.smoke:
         report["verify"].update(verify_training())

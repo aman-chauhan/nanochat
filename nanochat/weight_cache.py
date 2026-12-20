@@ -65,13 +65,17 @@ def cast(module, name, dtype):
 
 def _entries(model):
     """(module, kind, name, dtype) for everything this model can cache.
-    kind "cast": one buffer, name + SUFFIX. kind "fp8": three buffers, see Float8Linear.forward."""
+    kind "cast": one buffer, name + SUFFIX. kind "fp8": three buffers, see Float8Linear.forward. kind "rows":
+    four buffers for FP8 experts (nanochat/fp8_experts.py), the weight quantized per row in both orientations."""
     from nanochat.common import COMPUTE_DTYPE
     from nanochat.fp8 import Float8Linear
     out = []
     for module in model.modules():
         if isinstance(module, Float8Linear):
             out.append((module, "fp8", "weight", torch.float8_e4m3fn))
+            continue
+        if getattr(module, "fp8_rows", False): # FP8 experts: no bf16 copy needed, the weight gradient uses activations
+            out += [(module, "rows", name, torch.float8_e4m3fn) for name in ("w_up", "w_down")]
             continue
         for name in getattr(module, "CACHED_WEIGHTS", ()):
             weight = getattr(module, name)
@@ -83,8 +87,14 @@ def _entries(model):
 
 
 @torch.no_grad()
-def _refresh(cast_src, cast_dst, fp8_src, fp8_dst, fp8_inv_dst, fp8_t_dst):
+def _refresh(cast_src, cast_dst, fp8_src, fp8_dst, fp8_inv_dst, fp8_t_dst, rows_src, rows_q, rows_s, rows_tq, rows_ts):
     from nanochat.fp8 import _to_fp8
+    from nanochat.fp8_experts import quant_rows
+    for src, q, sc, tq, ts in zip(rows_src, rows_q, rows_s, rows_tq, rows_ts):
+        a, b = quant_rows(src)                   # (E, N, K) per row over K: the forward operand
+        q.copy_(a); sc.copy_(b)
+        a, b = quant_rows(src.transpose(-2, -1)) # (E, K, N) per row over N: the input-gradient operand
+        tq.copy_(a); ts.copy_(b)
     for src, dst in zip(cast_src, cast_dst):
         dst.copy_(src) # copy_ converts with the same rounding as .to()
     for src, dst, inv_dst, t_dst in zip(fp8_src, fp8_dst, fp8_inv_dst, fp8_t_dst):
@@ -99,7 +109,8 @@ def enable(model, compile_refresh=False):
     Call after FP8 conversion and before the first forward. Returns (tensors cached, bytes)."""
     if hasattr(model, "_weight_cache"):
         raise RuntimeError("weight cache already enabled on this model")
-    lists = dict(cast_src=[], cast_dst=[], fp8_src=[], fp8_dst=[], fp8_inv_dst=[], fp8_t_dst=[])
+    lists = dict(cast_src=[], cast_dst=[], fp8_src=[], fp8_dst=[], fp8_inv_dst=[], fp8_t_dst=[],
+                 rows_src=[], rows_q=[], rows_s=[], rows_tq=[], rows_ts=[])
     nbytes = 0
     for module, kind, name, dtype in _entries(model):
         weight = getattr(module, name)
@@ -108,6 +119,17 @@ def enable(model, compile_refresh=False):
             module.register_buffer(name + SUFFIX, buf, persistent=False)
             lists["cast_src"].append(weight); lists["cast_dst"].append(buf)
             nbytes += buf.numel() * buf.element_size()
+        elif kind == "rows":
+            e, n, k = weight.shape
+            dev = weight.device
+            bufs = dict(_fp8r=torch.empty(e, n, k, dtype=dtype, device=dev), _fp8r_s=torch.empty(e, n, device=dev),
+                        _fp8rt=torch.empty(e, k, n, dtype=dtype, device=dev), _fp8rt_s=torch.empty(e, k, device=dev))
+            for suffix, buf in bufs.items():
+                module.register_buffer(name + suffix + SUFFIX, buf, persistent=False)
+            lists["rows_src"].append(weight)
+            for key, suffix in (("rows_q", "_fp8r"), ("rows_s", "_fp8r_s"), ("rows_tq", "_fp8rt"), ("rows_ts", "_fp8rt_s")):
+                lists[key].append(bufs[suffix])
+            nbytes += 2 * e * n * k + 4 * e * (n + k)
         else:
             n, k = weight.shape
             bufs = (torch.empty(n, k, dtype=dtype, device=weight.device),           # fp8 weight, row-major
@@ -122,7 +144,7 @@ def enable(model, compile_refresh=False):
     fn = torch.compile(_refresh, dynamic=False) if compile_refresh else _refresh
     model._weight_cache = (fn, lists)
     refresh(model)
-    return len(lists["cast_dst"]) + len(lists["fp8_dst"]), nbytes
+    return len(lists["cast_dst"]) + len(lists["fp8_dst"]) + len(lists["rows_q"]), nbytes
 
 
 def refresh(model):
@@ -150,4 +172,11 @@ def check_fresh(model):
         if not (torch.equal(w_fp8.view(torch.uint8), dst.view(torch.uint8)) and torch.equal(w_inv, inv_dst)
                 and torch.equal(w_fp8.t().contiguous().view(torch.uint8), t_dst.view(torch.uint8))):
             stale.append(names[id(dst)])
+    from nanochat.fp8_experts import quant_rows
+    for src, q, sc, tq, ts in zip(lists["rows_src"], lists["rows_q"], lists["rows_s"], lists["rows_tq"], lists["rows_ts"]):
+        a, b = quant_rows(src)
+        at, bt = quant_rows(src.transpose(-2, -1))
+        if not (torch.equal(a.view(torch.uint8), q.view(torch.uint8)) and torch.equal(b, sc)
+                and torch.equal(at.view(torch.uint8), tq.view(torch.uint8)) and torch.equal(bt, ts)):
+            stale.append(names[id(q)])
     return stale
