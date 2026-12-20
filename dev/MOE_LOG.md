@@ -6,10 +6,10 @@ Working log for a study of when a Mixture of Experts model pays off in wall-cloc
 
 | | |
 |---|---|
-| Current step | 2: all training runs and CORE done. FP8 timing check running since 02:22 UTC, 2026-12-20. Next: the Step 2 gate |
+| Current step | Step 2 done; stopped at the Step 2 gate, waiting for the user's decision. The Section 7 rule says go to Step 3. GPU idle since 02:32 UTC, 2026-12-20 |
 | Code commit | `e451268` (frozen when D1 starts) |
 | Approved | Steps 0-2 plus D1T, cap $265. Stop at the Step 2 gate |
-| GPU-hours used | ~48.8 when CORE finished (02:22 UTC, 2026-12-20) |
+| GPU-hours used | ~49.0 (about $215 of the $265 cap; run time only, idle pod time not included) |
 
 ## Setup
 
@@ -95,6 +95,43 @@ Known limits:
 - **Upstream tuning.** The MoE settings were swept upstream at depth 16, so they may be better tuned for this size than the dense ones. Disclose.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Noise.** One repeat pair gives one sample of the noise, so a margin just above 0.002 is weak evidence.
+
+## 2026-12-20: Step 2 gate
+
+**Evidence**
+
+| Comparison at M4's training time | Margin | Verdict |
+|---|---|---|
+| M4 vs DT (dense, depth 16) | 0.0159 | Clearly better |
+| M4 vs LT (dense, depth 20) | 0.0064 | Clearly better |
+
+- Threshold 0.002, set before training and confirmed by the repeat pair. Neither margin is too close to call, so no repeat is required.
+- **Section 7: M4 beats both DT and LT, so the action is "Go to Step 3".** This also meets the proposal's definition of "MoE works" at depth 16, provisional until Step 4.
+- G > 1.16x at this length (the token ratio DT / M4).
+
+**Limits**
+
+- One pair per comparison at this length. The only noise estimate is at 1x.
+- LT trained 1.8% less time than M4, DT 0.35% less.
+- Weight decay is not adjusted for run length (Section 11). This could favor LT over M4, and M4 slightly over DT.
+- All learning results are BF16. With `--fp8` the slowdown is larger (next entry), and no FP8 model was trained to length.
+- The MoE settings were swept upstream at depth 16; LT is not proven to be the best dense model for this time.
+- Expert check on M4: 0 FAIL, 5 WARN.
+
+**Next, only after the user's decision:** the MoE speed bench, then a separate go for Step 3.
+
+## 2026-12-20: FP8 timing check done
+
+Speed only; no learning comparison. Depth 16, 100 steps each, median over steps after 10, the same method as Step 0. 02:22 to 02:32 UTC. FA3 on. Checkpoints deleted.
+
+| | BF16 (Step 0) ms | FP8 ms | FP8 saves | FP8 peak (GiB) |
+|---|---|---|---|---|
+| Dense | 1798 | 1658 | 7.8% | 47.9 |
+| MoE | 2080 | 2062 | 0.9% | 65.4 |
+| **Slowdown** | **1.16** | **1.24** | | |
+
+- FP8 helps dense much more than MoE, so the slowdown rises from 1.16x to 1.24x. FP8 converted 97 linear layers in each model; the routed experts are not linear layers and stay in BF16. This supports FP8 as part of the reason for upstream's larger slowdown.
+- Step 2 does not show that MoE wins with FP8 on: it tested G only up to 1.16x. The LT comparison is the more exposed one, since its margin is smaller and LT would probably speed up too (not measured).
 
 ## 2026-12-20: CORE done, FP8 timing check started
 
