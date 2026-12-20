@@ -70,9 +70,14 @@ import time
 
 import torch
 
-from nanochat.moe import MoE, Permute
+import torch.nn.functional as F
 
-VARIANTS = ("reference", "exact", "fused")
+from nanochat.moe import ExpertGroup, MoE, Permute, TopKRouter, run_experts_for_loop
+from nanochat.weight_cache import cast
+
+VARIANTS = ("reference", "exact", "fused")                  # the dispatch part
+CANDIDATES = ("top1max", "router_shared", "expert_loop")    # plan A7, each on top of exact
+ALL_VARIANTS = VARIANTS + CANDIDATES
 PROFILED_STEPS = 2
 # Per depth: device batch, warm-up and timed steps. Depth 24 MoE at device batch 16 would need about
 # 78 GB of the H100's 80 by the depth-16 run's memory per token, hence 8.
@@ -156,11 +161,96 @@ def fused_forward(self, x):
     return output.view(B, S, D)
 
 
-FORWARDS = {"reference": reference_forward, "exact": MoE.forward, "fused": fused_forward}
+# -----------------------------------------------------------------------------
+# Candidates (plan A7). Each is the exact dispatch plus one change. Fixed routing (plan A5) is honored by
+# every router path, so the accuracy check can give all versions the same routes.
+
+FORCED = {"selected": None} # (T, K) expert indices to use instead of the router's choice, or None
 
 
-def use(variant):
-    MoE.forward = FORWARDS[variant]
+def _select(self, biased_scores, argmax):
+    if FORCED["selected"] is not None:
+        return FORCED["selected"]
+    if argmax and self.top_k == 1:
+        return biased_scores.argmax(dim=-1, keepdim=True)
+    return torch.topk(biased_scores, k=self.top_k, dim=-1, sorted=False)[1]
+
+
+def route_from_logits(self, logits, argmax=False):
+    """TopKRouter.forward after the gate matmul, verbatim except for the selection (see _select)."""
+    scores = torch.sigmoid(logits.float())
+    biased_scores = scores + self.expert_bias
+    selected_experts = _select(self, biased_scores, argmax)
+    top_scores = scores.gather(dim=-1, index=selected_experts)
+    num_tokens_per_expert = torch.histc(selected_experts.float().view(-1), bins=self.num_experts, min=0, max=self.num_experts)
+    if self.training:
+        self.tokens_per_expert_counter += num_tokens_per_expert
+    return top_scores, selected_experts, num_tokens_per_expert
+
+
+ROUTER_PINNED = TopKRouter.forward
+EXPERTS_PINNED = ExpertGroup.forward
+
+
+def router_forced(self, x):
+    """The pinned router with the selection taken from FORCED when set (plan A5)."""
+    return route_from_logits(self, self.gate(x))
+
+
+def router_top1max(self, x):
+    """Top-1 by argmax instead of topk. argmax documents first-index ties; topk's tie order is unspecified."""
+    return route_from_logits(self, self.gate(x), argmax=True)
+
+
+def router_shared_forward(self, x):
+    """exact, with the router's E outputs computed in the shared expert's first matmul: both read x_flat,
+    so one GEMM of width hidden + E replaces two, and the input gradient is one GEMM too. BF16 only."""
+    from nanochat.fp8 import Float8Linear
+    se, r = self.shared_expert, self.router
+    assert not isinstance(se.w_up, Float8Linear), "router_shared is BF16 only"
+    B, S, D = x.shape
+    x_flat = x.view(-1, D)
+    hidden = se.w_up.weight.shape[0]
+    w = torch.cat([cast(se.w_up, "weight", x_flat.dtype), cast(r.gate, "weight", x_flat.dtype)])
+    up = F.linear(x_flat, w)
+    top_scores, selected_experts, num_tokens_per_expert = route_from_logits(r, up[:, hidden:])
+    order = torch.argsort(selected_experts.view(-1), stable=True)
+    inverse = torch.empty_like(order)
+    inverse[order] = torch.arange(order.numel(), device=order.device)
+    scores_sorted = Permute.apply(top_scores.view(-1), order, inverse)
+    x_slots = x_flat if self.top_k == 1 else x_flat.unsqueeze(1).expand(-1, self.top_k, -1).reshape(-1, D)
+    routed_input = Permute.apply(x_slots, order, inverse)
+    shared_output = se.w_down(F.relu(up[:, :hidden]).square())
+    routed_output = self.experts(routed_input, num_tokens_per_expert)
+    routed_output = routed_output * scores_sorted.unsqueeze(-1).to(routed_output.dtype)
+    combined = torch.zeros(B * S * self.top_k, D, dtype=routed_output.dtype, device=routed_output.device)
+    combined[order] = routed_output
+    output = combined.view(B * S, self.top_k, D).sum(dim=1)
+    output = output + shared_output
+    return output.view(B, S, D)
+
+
+def experts_loop(self, x, num_tokens_per_expert):
+    """Ordinary matmuls per expert instead of one grouped kernel (one host sync per layer)."""
+    dtype = torch.bfloat16 if x.is_cuda else x.dtype
+    return run_experts_for_loop(cast(self, "w_up", dtype), cast(self, "w_down", dtype), x, num_tokens_per_expert)
+
+
+# variant: (MoE.forward, TopKRouter.forward, ExpertGroup.forward)
+PARTS = {"reference": (reference_forward, ROUTER_PINNED, EXPERTS_PINNED),
+         "exact": (MoE.forward, ROUTER_PINNED, EXPERTS_PINNED),
+         "fused": (fused_forward, ROUTER_PINNED, EXPERTS_PINNED),
+         "top1max": (MoE.forward, router_top1max, EXPERTS_PINNED),
+         "router_shared": (router_shared_forward, ROUTER_PINNED, EXPERTS_PINNED),
+         "expert_loop": (MoE.forward, ROUTER_PINNED, experts_loop)}
+
+
+def use(variant, forced=False):
+    """Install a variant's three pieces. forced: route every token as FORCED says (plan A5)."""
+    moe_forward, router, experts = PARTS[variant]
+    MoE.forward = moe_forward
+    TopKRouter.forward = router_forced if forced and router is ROUTER_PINNED else router
+    ExpertGroup.forward = experts
 
 
 # -----------------------------------------------------------------------------
@@ -416,13 +506,18 @@ def judge(change, envelope):
     return all(verdicts.values()), verdicts
 
 
-def rounding_case(build, x, g, variants, backend="inductor"):
-    """variants: {name: setup(module) -> None}, the first being the current code. Returns envelope, control, changes."""
-    def run(setup, compiled):
+def rounding_case(build, x, g, variants, backend="inductor", truth_build=None):
+    """variants: {name: setup(module, forced) -> None}, the first being the current code. Returns envelope, control
+    and changes. With truth_build (the same layer, unconverted), also each version's accuracy against fp32 with
+    every token routed the same way (plan A5)."""
+    def run(setup, compiled, forced=False):
         torch._dynamo.reset()
         m = build()
-        setup(m)
-        return strip(layer_run(torch.compile(m, dynamic=False, backend=backend) if compiled else m, x, g))
+        setup(m, forced)
+        try:
+            return strip(layer_run(torch.compile(m, dynamic=False, backend=backend) if compiled else m, x, g))
+        finally:
+            use("exact")
     names = list(variants)
     cur = variants[names[0]]
     cur_eager, cur_comp, cur_comp2 = run(cur, False), run(cur, True), run(cur, True)
@@ -432,7 +527,81 @@ def rounding_case(build, x, g, variants, backend="inductor"):
         d = tensor_diffs(run(variants[n], True), cur_comp)
         passed, per = judge(d, res["envelope"])
         res["changes"][n] = dict(diffs=d, passed=passed, per_tensor=per)
+    if truth_build is not None:
+        m = build()
+        FORCED["selected"] = pinned_routes(m, x) if hasattr(m, "router") else None
+        try:
+            truth = fp32_truth(truth_build, x, g)
+            errors = {n: relative_errors(run(variants[n], True, forced=True), truth) for n in names}
+        finally:
+            FORCED["selected"] = None
+        res["accuracy"] = {"current": errors[names[0]], "changes": {}}
+        for n in names[1:]:
+            ratio = {t: errors[n][t] / max(errors[names[0]][t], 1e-30) for t in errors[n]}
+            res["accuracy"]["changes"][n] = dict(errors=errors[n], ratio=ratio, passed=all(v <= ACCURACY_FACTOR for v in ratio.values()))
     return res
+
+
+# -----------------------------------------------------------------------------
+# Accuracy against fp32 (plan A5)
+
+ACCURACY_FACTOR = 1.10 # per tensor, a change's error against fp32 may be at most 10% above the current code's
+
+
+def pinned_routes(moe, x):
+    """The pinned router's choice for x (eager, as trained), used to route every version the same way."""
+    use("exact")
+    with torch.no_grad():
+        return moe.router(x.reshape(-1, x.shape[-1]))[1].clone()
+
+
+def experts_loop_fp32(self, x, num_tokens_per_expert):
+    return run_experts_for_loop(cast(self, "w_up", x.dtype), cast(self, "w_down", x.dtype), x, num_tokens_per_expert)
+
+
+def fp32_truth(build_fp32, x, g):
+    """The layer in fp32 without TF32, experts through the per-expert loop, routes from FORCED."""
+    prev = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        use("reference", forced=True)
+        ExpertGroup.forward = experts_loop_fp32
+        torch._dynamo.reset()
+        return strip(layer_run(build_fp32(), x.float(), g.float()))
+    finally:
+        torch.set_float32_matmul_precision(prev)
+        use("exact")
+
+
+def relative_errors(r, truth):
+    """norm(version - fp32) / norm(fp32) per named tensor."""
+    named = {"output": (r[0], truth[0]), "grad_input": (r[1], truth[1])}
+    named.update({"grad_" + n: (r[2][n], truth[2][n]) for n in r[2]})
+    return {n: ((u.float() - v.float()).norm() / v.float().norm().clamp_min(1e-30)).item() for n, (u, v) in named.items()}
+
+
+def routing_agreement(sh, x, batches=8):
+    """Route-level checks the layer comparison can't show. top1max: does argmax pick topk's expert? router_shared:
+    how many tokens change expert when the gate comes from the shared expert's matmul? Eager, bf16, biases spread
+    as in a trained router (std 0.1); input scaled 1x to 4x so some sigmoid scores saturate."""
+    m = make_layer(sh)
+    m.router.expert_bias.normal_(std=0.1)
+    se, r = m.shared_expert, m.router
+    out = dict(tokens=0, top1max_mismatch=0, exact_ties=0, router_shared_flips=0)
+    with torch.no_grad():
+        for i in range(batches):
+            xf = (x * (1 + i % 4)).reshape(-1, x.shape[-1])
+            scores = torch.sigmoid(r.gate(xf).float())
+            biased = scores + r.expert_bias
+            top2 = torch.topk(biased, k=2, dim=-1).values
+            out["exact_ties"] += int((top2[:, 0] == top2[:, 1]).sum())
+            out["top1max_mismatch"] += int((biased.argmax(-1) != torch.topk(biased, 1, dim=-1)[1].squeeze(-1)).sum())
+            hidden = se.w_up.weight.shape[0]
+            up = F.linear(xf, torch.cat([cast(se.w_up, "weight", xf.dtype), cast(r.gate, "weight", xf.dtype)]))
+            fused = torch.sigmoid(up[:, hidden:].float()) + r.expert_bias
+            out["router_shared_flips"] += int((fused.argmax(-1) != biased.argmax(-1)).sum())
+            out["tokens"] += xf.shape[0]
+    return out
 
 
 def fp8_scale_check(sh, layers, n_random=64):
@@ -469,22 +638,26 @@ def run_rounding_part(args, sh):
     report = {}
     # Dispatch rewrite: the forward is a class attribute, so each variant's setup swaps it
     report["dispatch"] = rounding_case(lambda: make_layer(sh), x, g,
-                                       {v: (lambda m, v=v: use(v)) for v in VARIANTS})
+                                       {v: (lambda m, forced, v=v: use(v, forced)) for v in ALL_VARIANTS},
+                                       truth_build=lambda: make_layer(sh))
+    report["routing"] = routing_agreement(sh, x)
     use("exact")
     # Weight cache
-    def linear_fp8():
+    def linear(): # one plain Linear; linear_fp8 converts this same layer
         torch.manual_seed(0)
-        return Float8Linear.from_float(torch.nn.Linear(sh["n_embd"], 4 * sh["n_embd"], bias=False, device=sh["device"]))
-    cache_variants = {"off": lambda m: None,
-                      "eager_refresh": lambda m: weight_cache.enable(m),
-                      "compiled_refresh": lambda m: weight_cache.enable(m, compile_refresh=True)}
-    for name, build, out_dim in (("moe_bf16", lambda: make_layer(sh), sh["n_embd"]),
-                                 ("moe_fp8_shared", lambda: fp8_convert(make_layer(sh)), sh["n_embd"]),
-                                 ("linear_fp8", linear_fp8, 4 * sh["n_embd"])):
+        return torch.nn.Linear(sh["n_embd"], 4 * sh["n_embd"], bias=False, device=sh["device"])
+    def linear_fp8():
+        return Float8Linear.from_float(linear())
+    cache_variants = {"off": lambda m, forced: use("exact", forced),
+                      "eager_refresh": lambda m, forced: (use("exact", forced), weight_cache.enable(m)),
+                      "compiled_refresh": lambda m, forced: (use("exact", forced), weight_cache.enable(m, compile_refresh=True))}
+    for name, build, truth, out_dim in (("moe_bf16", lambda: make_layer(sh), lambda: make_layer(sh), sh["n_embd"]),
+                                        ("moe_fp8_shared", lambda: fp8_convert(make_layer(sh)), lambda: make_layer(sh), sh["n_embd"]),
+                                        ("linear_fp8", linear_fp8, linear, 4 * sh["n_embd"])):
         gg = torch.randn(sh["B"], sh["S"], out_dim, device=sh["device"]).to(COMPUTE_DTYPE)
         # CPU inductor crashes on some FP8 graphs ("stack smashing detected"), cache on or off; the GPU uses inductor
         backend = "aot_eager" if sh["device"] == "cpu" and "fp8" in name else "inductor"
-        report[f"cache_{name}"] = rounding_case(build, x, gg, cache_variants, backend)
+        report[f"cache_{name}"] = rounding_case(build, x, gg, cache_variants, backend, truth_build=truth)
     report["fp8_scales"] = fp8_scale_check(sh, [fp8_convert(make_layer(sh)), linear_fp8()])
     with open(os.path.join(args.out_dir, "report_rounding.json"), "w") as f:
         json.dump(report, f, indent=2)
@@ -493,7 +666,7 @@ def run_rounding_part(args, sh):
           f"\n(the envelope) or the floors: relative {REL_FLOOR:.1e} in norm, and {ABS_FLOOR:.1e} of the tensor's magnitude per element."
           "\nRelative differences are norm(diff) / norm(current). bf16 steps are diagnostic only (inflated where values cancel).")
     for case, r in report.items():
-        if case == "fp8_scales":
+        if case in ("fp8_scales", "routing"):
             continue
         print(f"\n{case}: current code compiled twice identical: {r['control_identical']}")
         for n, ch in r["changes"].items():
@@ -504,6 +677,18 @@ def run_rounding_part(args, sh):
                     print(f"    {t:<34} rel {d['rel']:.1e} (envelope {e['rel']:.1e})  max {d['max_steps']:.1f} bf16 steps"
                           f"  {d['share_differing']:.2%} of elements differ  max abs {d['max_abs']:.1e} at magnitude up to {d['magnitude']:.1e}"
                           + ("" if ch["per_tensor"][t] else "  <-- outside"))
+        if "accuracy" in r:
+            acc = r["accuracy"]
+            worst_cur = max(acc["current"].values())
+            print(f"  accuracy against fp32, same routes (PASS = every tensor's error at most {ACCURACY_FACTOR}x the current code's;"
+                  f" current code's largest error {worst_cur:.1e}):")
+            for n, ch in acc["changes"].items():
+                t, ratio = max(ch["ratio"].items(), key=lambda kv: kv[1])
+                print(f"    {n:<18} {'PASS' if ch['passed'] else 'FAIL'}  worst ratio {ratio:.3f} ({t}),"
+                      f" best {min(ch['ratio'].values()):.3f}")
+    ra = report["routing"]
+    print(f"\nRouting, {ra['tokens']:,} tokens, eager bf16: top1max picks a different expert from topk for {ra['top1max_mismatch']}"
+          f" ({ra['exact_ties']} exact ties); router_shared changes the expert for {ra['router_shared_flips']}.")
     f8 = report["fp8_scales"]
     print(f"\nFP8 quantization, eager vs compiled, {f8['weights']} weights: scale differs for {f8['scale_mismatch']}, "
           f"bytes differ for {f8['byte_mismatch']} (at most {f8['max_share_bytes_differing']:.2%} of a weight's bytes)")

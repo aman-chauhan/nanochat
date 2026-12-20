@@ -76,6 +76,8 @@ def test_smoke_rounding(tmp_path):
                    cwd=root, env=dict(os.environ, NANOCHAT_DTYPE="bfloat16"), check=True, capture_output=True)
     r = json.loads((tmp_path / "report_rounding.json").read_text())
     assert r["dispatch"]["changes"]["exact"]["passed"]
+    assert all(ch["passed"] for ch in r["dispatch"]["accuracy"]["changes"].values())
+    assert r["routing"]["tokens"] > 0 and r["routing"]["top1max_mismatch"] == 0
     for case in ("cache_moe_bf16", "cache_moe_fp8_shared", "cache_linear_fp8"):
         assert all(ch["passed"] for ch in r[case]["changes"].values()), case
     assert r["fp8_scales"]["weights"] > 64
@@ -146,3 +148,36 @@ def test_step_workers_end_to_end_on_cpu(tmp_path):
         assert (tmp_path / f"trace_{t}.json.gz").exists() and (tmp_path / f"step_{t}_rep1.json").exists()
     a, b = (run_worker("train_hash", config("exact", depth=2), str(tmp_path), steps=2) for _ in range(2))
     assert len(a["losses"]) == 2 and a["hash"] == b["hash"]           # CPU training repeats exactly
+
+
+def test_accuracy_check_catches_a_less_accurate_change_and_honors_routes():
+    # Plan A5 on CPU, bf16 activations: an extra fp8 rounding of the output must fail the accuracy check;
+    # the candidates are all at least as accurate here; and forced routes really change the output.
+    import torch
+    import scripts.moe_speed_bench as b
+    sh = b.shapes(smoke=True)
+    x = torch.randn(sh["B"], sh["S"], sh["n_embd"]).bfloat16()
+    g = torch.randn_like(x)
+    exact = b.PARTS["exact"][0]
+    b.PARTS["worse"] = (lambda self, x: exact(self, x).to(torch.float8_e4m3fn).to(x.dtype), b.ROUTER_PINNED, b.EXPERTS_PINNED)
+    try:
+        variants = {v: (lambda m, forced, v=v: b.use(v, forced)) for v in ("exact", "worse") + b.CANDIDATES}
+        r = b.rounding_case(lambda: b.make_layer(sh), x, g, variants, backend="aot_eager", truth_build=lambda: b.make_layer(sh))
+    finally:
+        del b.PARTS["worse"]
+        b.use("exact")
+    acc = r["accuracy"]["changes"]
+    assert not acc["worse"]["passed"] and max(acc["worse"]["ratio"].values()) > 2
+    assert all(acc[v]["passed"] for v in b.CANDIDATES)
+    m = b.make_layer(sh)
+    routes = b.pinned_routes(m, x)
+    with torch.no_grad():
+        base = m(x)
+        b.FORCED["selected"] = (routes + 1) % 8
+        try:
+            b.use("exact", forced=True)
+            moved = m(x)
+        finally:
+            b.FORCED["selected"] = None
+            b.use("exact")
+    assert not torch.equal(base, moved)
