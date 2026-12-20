@@ -107,4 +107,4 @@ Results go to `run_records/moe_speed/`. The weight cache is opt-in: `base_train 
 | `327cf3e` | Optional once-per-step weight cache, `--cache-weights`, tests, bench part `weight-cache` |
 | `103d4a6` | Bench part `rounding` and its pass rule |
 | `fc5dd89` | Refresh the way the model runs (FP8 needs compiled refresh); bench notes point to the rounding check |
-| (next) | `dev/moe_trace_breakdown.py`, the step-time breakdown above, and the bench's "conversions and copies" bucket fixed |
+| `bfeaa6d` | `dev/moe_trace_breakdown.py`, the step-time breakdown above, and the bench's "conversions and copies" bucket fixed |
