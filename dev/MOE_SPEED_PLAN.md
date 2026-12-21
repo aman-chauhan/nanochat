@@ -106,6 +106,6 @@ New in the bench: `stack` = fused + top1max + router_shared. It always runs with
 | Bench fixes after attempt 1 | `expert_loop` dropped. Every worker writes `logs/<name>.log`, and a failure prints its last lines. A failed item is recorded in the report and the part goes on. Reports are rewritten after every item |
 | B, attempt 2 (2026-12-21, about 00:58-03:13 UTC) | Done; session B cost $11.15 in total. All five changes pass rules C1 and C2. Rule C3 is not met: the FP8 expert block is slower than BF16 at both depths. Depth 24 ran at 131,072 tokens per step, which inflates MoE's per-step costs. Headlines in MOE_LOG (Speed study) |
 | Session C bench changes | Done, `6331724`. Tested on CPU only |
-| Session C | After Step 3; needs the user's go |
+| Session C (2026-12-21, 21:57-23:37 UTC) | Done, $7.29. Rule 1: the stack is adoptable (4.7% faster than the pinned code; rounding, accuracy and fast path pass). Rule 2: FP8 on the shared expert only at depth 16 (by 4.6 ms beyond the spread), FP8 everywhere at depth 24. Rule 3: depth 24 at the training batch, MoE/dense 1.222x exact (estimate 1.23x) and 1.164x stack. Rule 4: the stack does not fit at micro-batch 16. Results in dev/MOE_SPEED.md |
 
 Everything in A was tested on CPU only, where FP8 matmuls are emulated and timings mean nothing. B is the first real measurement.

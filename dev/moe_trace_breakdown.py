@@ -27,6 +27,7 @@ def category(kernel, op, dims, phase):
         if 8 in sizes and min(sizes) == 8: return "MoE: router matmuls"
         if 4 * N_EMBD in sizes: return "dense MLP matmuls"
         if 2 * N_EMBD in sizes: return "shared expert matmuls"
+        if 2 * N_EMBD + 8 in sizes: return "shared expert matmuls" # router_shared/stack: router rows merged into w_up
         if sizes and min(sizes) == N_EMBD: return "attention projections"
         return "other matmuls"
     if "topk" in k or "topk" in o: return "MoE: top-k"

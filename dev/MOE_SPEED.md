@@ -15,6 +15,8 @@ This branch tries to cut that overhead **without changing what the model compute
 | Dispatch rewrite (`eb6deb7`) | Moves tokens to experts with an explicit permutation (gather in both directions) instead of indexing | 42 ms faster per step (2.0%); MoE/dense 1.160x to 1.137x | Pass | Worth keeping; upstream candidate |
 | Fused combine (bench variant only) | Also fuses the recombine | 3.5 ms faster than the rewrite | Pass | Not worth a separate change |
 | Weight cache (`327cf3e`, `fc5dd89`) | Converts each weight once per optimizer step instead of every micro-step | BF16: 0.3-0.6% for dense and MoE alike, so the slowdown doesn't move. FP8: MoE 1.2-1.3%, slowdown 1.215x to 1.205x | Pass; bit-identical with a compiled refresh | Too small alone; useful only inside an FP8-experts path |
+| Stack (sessions B and C, `bba54e2`, bench variant) | Rewrite + fused combine + top-1 by argmax + router rows merged into the shared expert's first matmul + compiled weight cache | Depth 16: 1,982.6 ms vs pinned 2,080.2 (4.7% faster); MoE/dense 1.163x to 1.108x. Depth 24 at 524,288 tokens: 1.222x (exact) to 1.164x | Pass (worst 1.052x the pinned code's fp32 error; same routes for all 524,288 tokens); fast path pass | Adoptable (rules C1, C2). Upstream candidate |
+| FP8 routed experts (`697553d`, bench only) | `torch._scaled_grouped_mm` with row-wise scales, BF16 weight gradients | Expert block slower than BF16: 3.66 vs 3.52 ms (depth 16), 3.08 vs 2.55 ms (depth 24) | Accuracy within the Float8Linear bar | Not worth it without fused quantization kernels (rule C3 not met) |
 | Bench (`scripts/moe_speed_bench.py`) | Step timing, per-component profile, bit-identity and rounding checks | Used for everything above | | Done |
 
 ## Results (H100, 2026-12-20)
@@ -98,9 +100,48 @@ python -m pytest tests/test_moe_permute.py tests/test_weight_cache.py tests/test
 
 Results go to `run_records/moe_speed/`. The weight cache is opt-in: `base_train --cache-weights=compiled` (or `eager`, BF16 only). FP8 routed experts (`nanochat/fp8_experts.py`) are bench-only. The plan for the next GPU session, and the rules its results are judged by, are in `dev/MOE_SPEED_PLAN.md`.
 
+## Session C results (H100, 2026-12-21; $7.29)
+
+| Depth 16, 524,288 tokens per step | ms per step | x dense | Peak GiB |
+|---|---|---|---|
+| Dense | 1,789.5 | | 47.1 |
+| Pinned MoE | 2,080.2 | 1.163 | 57.4 |
+| Exact | 2,039.4 | 1.140 | 57.2 |
+| Stack | 1,982.6 | 1.108 | 57.4 |
+| Dense, FP8 everywhere | 1,654.5 | | 47.9 |
+| Stack, FP8 everywhere | 1,968.2 | 1.190 (vs dense FP8) | 65.5 |
+| Stack, FP8 on the shared expert only | 1,960.0 | 1.185 (vs dense FP8) | 54.2 |
+
+| Depth 24, 524,288 tokens per step (32 micro-steps of 8) | ms per step | x dense | Peak GiB |
+|---|---|---|---|
+| Dense | 5,180.3 | | 36.8 |
+| Exact | 6,330.5 | 1.222 | 59.7 |
+| Stack | 6,031.0 | 1.164 | 60.0 |
+| Dense, FP8 everywhere | 4,537.7 | | 32.4 |
+| Stack, FP8 everywhere | 5,664.0 | 1.248 (vs dense FP8) | 60.6 |
+| Stack, FP8 on the shared expert only | 5,825.0 | 1.284 (vs dense FP8) | 58.0 |
+
+At micro-batch 16, depth-24 dense fits (58.8 GiB, 3.1% faster) but the stack runs out of memory, so MoE stays at micro-batch 8.
+
+- **FP8 helps MoE much less than dense.** It saves dense 7.5% (depth 16) and 12.4% (depth 24), but the stack only 0.7-1.1% and 6.1%, because the routed experts stay BF16. So FP8 widens MoE's slowdown: 1.108x to 1.19x at depth 16, 1.164x to 1.25x at depth 24. Scope: at depth 16 the shared expert only wins by 8.3 ms (4.6 ms beyond the spread; session B's single-process 36 ms `lm_head` cost did not reproduce at that size), at depth 24 FP8 everywhere wins by 161 ms.
+- **Where MoE's extra time goes at depth 24** (stack vs dense, kernel time plus idle gaps, about 886 ms per step; `dev/moe_trace_breakdown.py` with the merged router matmul now counted as shared expert):
+
+  | Cause | ms per step | Share |
+  |---|---|---|
+  | Gradient bookkeeping and optimizer: expert gradient accumulation +223, its bf16-to-fp32 casts +102, optimizer +158, other accumulation -27 | +457 | 52% |
+  | Matmuls (routed + shared + attention, against dense MLP + attention) | +204 | 23% |
+  | RMSNorm kernels with fused gathers | +107 | 12% |
+  | Routing (sort and count, dispatch and combine) | +97 | 11% |
+  | Idle gaps inside phases | +81 | 9% |
+  | Everything else | -59 | -7% |
+
+  At depth 16 the same split is about +60 bookkeeping, +62 matmuls, +24 routing. The bookkeeping grows with expert parameters times micro-steps: depth 24 has about 3.4x the expert parameters and, at micro-batch 8, 4x the micro-steps. Every micro-step, each expert weight gradient is converted from bf16 to fp32 (`triton_poi_fused__to_copy`) and then added into the fp32 gradient (`aten::add_`): two passes over 8x the MLP weights.
+
 ## Open items
 
-1. **FP8 routed experts.** Not started, and the traces argue against it at depth 16: FP8 already nets about zero for MoE, and routed experts have the shared expert's shapes, which net only about 1% of the step. Worth revisiting at larger widths. The weight cache doesn't change this: weights are about a tenth of the quantization work.
+0. **Gradient bookkeeping (session C finding, the largest remaining cost at depth 24).** Candidates without custom kernels: let `torch.compile` see the gradient accumulation (compiled autograd), so the cast fuses into the add and one of the two passes goes (about 100 ms at depth 24, plus about 40 ms for dense); fewer micro-steps, which needs memory (the stack doesn't fit at micro-batch 16); and the optimizer's +158 ms per step for the experts. Untested.
+
+1. **FP8 routed experts.** Measured in session B: slower than BF16 at both depths (see Status). Before that, the traces argued against it at depth 16: FP8 already nets about zero for MoE, and routed experts have the shared expert's shapes, which net only about 1% of the step. Worth revisiting at larger widths. The weight cache doesn't change this: weights are about a tenth of the quantization work.
 2. **Remaining overhead.** See "Where the MoE step's time goes": grouped-matmul inefficiency (about 41 ms) and about 115 ms of small MoE-only kernels. A dense trace (5-10 min of GPU) would turn the inferred MoE-minus-dense split into a measured one.
 3. **Weight cache on the H100 with `fc5dd89` defaults.** Optional: rerun `--part=weight-cache` (about 45 min) to confirm the compiled-refresh layer checks.
 4. **Upstream pull request for the dispatch rewrite.** It would need porting onto upstream's current MoE code, then rerunning the bench and the rounding check.
