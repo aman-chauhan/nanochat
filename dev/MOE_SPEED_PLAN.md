@@ -105,7 +105,7 @@ New in the bench: `stack` = fused + top1max + router_shared. It always runs with
 | B, attempt 1 (2026-12-20, 23:26-23:43 UTC) | Stopped in B1 after 16.6 min ($1.22): `expert_loop` ran out of memory. The part ended at the first failure and its report is written only at the end, so five finished candidates' results were lost; worker output was hidden. Measured before the crash: determinism costs the pinned step 24% (2,080 to 2,585 ms), and the pinned code repeats bit for bit over 3 deterministic steps. The rerun of the failing step alone took 51 s ($0.06) |
 | Bench fixes after attempt 1 | `expert_loop` dropped. Every worker writes `logs/<name>.log`, and a failure prints its last lines. A failed item is recorded in the report and the part goes on. Reports are rewritten after every item |
 | B, attempt 2 (2026-12-21, about 00:58-03:13 UTC) | Done; session B cost $11.15 in total. All five changes pass rules C1 and C2. Rule C3 is not met: the FP8 expert block is slower than BF16 at both depths. Depth 24 ran at 131,072 tokens per step, which inflates MoE's per-step costs. Headlines in MOE_LOG (Speed study) |
-| Session C bench changes | Done (this commit). Tested on CPU only |
+| Session C bench changes | Done, `6331724`. Tested on CPU only |
 | Session C | After Step 3; needs the user's go |
 
 Everything in A was tested on CPU only, where FP8 matmuls are emulated and timings mean nothing. B is the first real measurement.
