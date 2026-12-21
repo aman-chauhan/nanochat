@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | Step 3 closed ($70.68; last 4 declined). Now: LAST8 checkpoint probe, then speed session C (approved 2026-12-21) |
+| Current step | Step 3 closed ($70.68; last 4 declined). LAST8 checkpoint probe done. Now: speed session C (approved 2026-12-21) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 3.53 ($15.50). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 3.53 ($15.50). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -142,7 +142,7 @@ Limits of the gate result:
 - [x] User's decision after M4b's expert check FAIL: keep M4b as it is and run LTb
 - [x] User's decision on Step 3: middle 8 and last 8 (2026-12-21)
 - [x] Possible third Step 3 run: the fixed rule named last 4; the user declined (2026-12-21). Step 3 closed at $70.68
-- [ ] LAST8 checkpoint probe (approved 2026-12-21, about $0.50): when layer 15's experts 1 and 6 died, and whether their biases trade tokens. Then delete LAST8's intermediate checkpoints
+- [x] LAST8 checkpoint probe: experts 1 and 6 of layer 15 were both dead by step 2,000; the two trade one block of about a quarter of the tokens. Intermediate checkpoints deleted
 - [x] Step 3: MID8 and LAST8, their expert checks, then the rules: both lose to M4, tie with each other (entry "Step 3 done, rules applied")
 - [ ] Speed session C (moe-speed): stacked speed changes at depth 16, the FP8 shared-expert-only scope repeated, and depth 24 at the training batch of 524,288 tokens per step with peak memory recorded. About 2 h, about $8, cap $12. Runs after Step 3, once the bench commit and the user's go arrive.
 - [ ] User's decision on adopting the dispatch rewrite or the weight cache (a new pin would be needed)
@@ -165,7 +165,7 @@ Limits of the gate result:
 - **BF16 only.** All learning results are BF16. With `--fp8` the slowdown rises from 1.16x to 1.24x, and no FP8 model was trained to length.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Upstream figures** (1.1x compute efficiency, 1.3-1.6x slowdown) come only from the `moe3` commit message.
-- Aux-loss-free balancing hides dead experts: load stays normal while the gate goes to zero. M4b lost layer 1's expert 1 at 4x with no visible cost to val_bpb. A fix (for example router weight decay) would need a new pin, so it's out of scope for this study.
+- Aux-loss-free balancing hides dead experts: load stays normal while the gate goes to zero. M4b lost layer 1's expert 1 at 4x with no visible cost to val_bpb. **2 of 4 MoE runs at 4x lost experts, both in an edge layer:** M4b layer 1 (expert 1, died between steps 4,000 and 6,000) and LAST8 layer 15 (experts 1 and 6, both already dead at step 2,000, the first kept checkpoint). M4 and MID8 lost none. In both runs the dead experts keep a normal share of tokens and give them no routed output. A fix (for example router weight decay) would need a new pin, so it's out of scope for this study.
 
 ## History
 
@@ -721,6 +721,31 @@ Against M4 at the same step, LAST8 was behind by 0.0029 at 1k, 0.0043-0.0050 fro
 1. **No last-4 run.** The third-run rule named last 4, and the user declined: the three points on the MoE-layers curve (0, 8 and 16 layers) already show its shape, and last 4 would include layer 15 again. **Step 3 is closed at $70.68.**
 2. **Approved: LAST8 checkpoint probe**, the same procedure as M4b's, about $0.50. For layer 15's experts 1 and 6 at every kept checkpoint (2,000 to 14,336): mean gate, token share, routing bias and contribution. When each died, and whether afterwards the two biases trade the unwanted tokens back and forth as M4b's experts 1 and 6 did. Then add it to the dead-expert limit and delete LAST8's intermediate checkpoints, keeping the final one.
 3. **Approved: speed session C** after the probe, on `moe-speed` at `bba54e2`. Budget about $9; stop and ask if heading past $12.
+
+### 2026-12-21 21:56: LAST8 checkpoint probe: layer 15's experts 1 and 6 were dead by step 2,000
+
+Same procedure as M4b's: the unchanged expert check on each intermediate checkpoint (2,000 to 14,000) plus the final one, then a script that reads only the JSON. "Dead" is the script's FAIL level, as for M4b: contribution under 0.10x the layer's average. 21:51 to 21:56 UTC, 0.08 GPU-hours ($0.33). Exit 0. Pin check clean before; GPU idle.
+
+| Step | Expert 1: gate / share / bias | Expert 6: gate / share / bias | Share 1 + 6 | Bias 1 - 6 | Layer 15 CV | Routed / shared |
+|---|---|---|---|---|---|---|
+| 2,000 | 0 / 0.0% / +0.121 | 3e-8 / 24.4% / +0.123 | 24.4% | -0.002 | 0.522 | 0.14 |
+| 4,000 | 0.004 / 0.0% / +0.131 | 1e-5 / 20.5% / +0.133 | 20.5% | -0.002 | 0.461 | 0.15 |
+| 6,000 | 0.004 / 0.6% / +0.116 | 4e-4 / 23.8% / +0.118 | 24.4% | -0.002 | 0.499 | 0.06 |
+| 8,000 | 0.008 / 16.0% / +0.120 | 0.008 / 5.6% / +0.120 | 21.6% | 0.000 | 0.251 | 0.05 |
+| 10,000 | 6e-5 / 14.2% / +0.143 | 0.031 / 11.2% / +0.136 | 25.4% | +0.007 | 0.090 | 0.05 |
+| 12,000 | 4e-5 / 9.7% / +0.163 | 0.028 / 14.9% / +0.158 | 24.6% | +0.005 | 0.122 | 0.06 |
+| 14,000 | 3e-5 / 10.2% / +0.179 | 0.013 / 14.3% / +0.176 | 24.5% | +0.003 | 0.105 | 0.07 |
+| 14,336 | 3e-5 / 10.2% / +0.180 | 0.013 / 14.6% / +0.177 | 24.8% | +0.003 | 0.101 | 0.07 |
+
+Contribution is 0.00x (under 1e-14) for both experts at every checkpoint. The other six experts' mean gates are 0.50-0.72 throughout.
+
+- **When they died: before step 2,000, for both.** That is the first kept checkpoint, so the probe cannot say more. At 2,000 expert 1 gets no tokens at all and expert 6 has a gate of 3e-8. Narrowing it down would need a rerun with earlier checkpoints, which is not approved. Unlike M4b, whose expert 1 was alive at 4,000 and dead at 6,000.
+- **Do they trade the unwanted tokens? Yes, one block between two dead experts.** Their combined share stays at 20.5-25.4% at every checkpoint, about two experts' fair share (25%), while who holds it changes. At 2,000-6,000 expert 6's bias is 0.002 higher and it takes almost all of the block (20-24%), with expert 1 at 0-0.6%. At 8,000 the biases are equal and expert 1 holds 16.0%. From 10,000 expert 1's bias is 0.003-0.007 higher and the block is split, 10-14% each. The biases stay within 0.007 of each other (seven updates) and are the two highest in the layer, rising from 0.12 to 0.18.
+- **Difference from M4b.** In M4b the block swung between a dead expert and a live one (expert 6, gate 0.37-0.41 when holding it), so part of the time those tokens got some routed output. In LAST8 both partners are dead, so about a quarter of layer 15's tokens get no routed output at any checkpoint.
+- Layer 15's load CV drops from about 0.5 (2,000-6,000) to about 0.1 (10,000 on) once expert 1 picks up part of the block; the dead experts' tokens make the load look balanced. Layer 15's routed output is 0.05-0.15x the shared expert's throughout; layer 14's was flagged at 0.07-0.08x at 4,000-6,000. No other layer had a FAIL at any checkpoint.
+- Measured at the checkpoints only; what happens between them is not known.
+
+Added to the dead-expert note in Known limits. LAST8's intermediate checkpoints 002000-014000 deleted (21 files); 014336 kept. Tables in run_records/expert_check/trajectory_LAST8.md, reports in run_records/expert_check/LAST8_steps.
 
 ## Speed study
 
