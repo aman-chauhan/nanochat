@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | "M4 beats LT" stands (average margin 0.0064 over two seeds). Speed bench session B stopped on a failure in its first part (23:43 UTC); waiting for the user. The GPU has been idle since 23:43 UTC. Step 3 waits for the user's go |
+| Current step | "M4 beats LT" stands (average margin 0.0064 over two seeds). Speed bench session B stopped in part 1: the `expert_loop` candidate runs out of memory. Waiting for the user. The GPU has been idle since 00:09 UTC, 2026-12-21. Step 3 waits for the user's go |
 | Code commit | `e451268`, frozen since D1 started |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 1.27 ($5.57). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 1.28 ($5.63). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -613,7 +613,7 @@ Under the rule (stop only on a FAIL), LTb was not started. All of M4b's checkpoi
 
 ## Speed study
 
-Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 1.27 h, $5.57.
+Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 1.28 h, $5.63.
 
 **Rule.** Reject any change that alters model outputs beyond normal rounding (Section 9). Bit-identity is sufficient but not required. Any change to code that dense also runs applies to dense too, and needs a new pin before Step 3.
 
@@ -694,6 +694,7 @@ Branch `moe-speed` at `77bf759`, plan `dev/MOE_SPEED_PLAN.md` (B1-B6), approved 
   - Under the deterministic settings the pinned code repeated itself over 3 training steps: the candidate checks only run when its two hashes match. The hash values and the operator survey were not saved.
   - The `exact`, `fused`, `exact` with compiled cache, `top1max` and `router_shared` deterministic runs completed; their results were not saved.
 - Likely cause, not confirmed: `expert_loop` replaces the grouped kernel with a per-expert loop that reads token counts on the host. The CPU tests could not exercise this on a GPU, since on the CPU the pinned code already uses that loop. It may also fail in B3, which times the same variant.
+- **Cause found (2026-12-21, 00:08 to 00:09 UTC, 51 s, about $0.06),** approved by the user: the failing worker alone, same config, output kept (`run_records/logs/speed_B_expert_loop.log`). `torch.OutOfMemoryError` in the first backward pass: it tried to allocate 8.00 GiB with 73.26 GiB of 79.18 GiB in use. Depth 16, device batch 32, deterministic settings on. Not tested: whether it also runs out of memory without the deterministic settings (B3's case).
 
 ## Corrections
 
