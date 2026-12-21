@@ -8,9 +8,9 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | Step 3 done (20:24 UTC, 2026-12-21): MID8 and LAST8 both lose to M4; placement made no measurable difference. **GPU idle, nothing queued.** Waiting on the user: a possible third Step 3 run (candidate by the fixed rule: last 4, not approved) and speed session C |
+| Current step | Step 3 closed ($70.68; last 4 declined). Now: LAST8 checkpoint probe, then speed session C (approved 2026-12-21) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268` |
-| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68) |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 |
 | GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 3.53 ($15.50). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
@@ -141,8 +141,8 @@ Limits of the gate result:
 - [x] When M4b's layer 1 expert 1 died: between steps 4,000 and 6,000 (checkpoints 4,000, 6,000 and 14,336 kept)
 - [x] User's decision after M4b's expert check FAIL: keep M4b as it is and run LTb
 - [x] User's decision on Step 3: middle 8 and last 8 (2026-12-21)
-- [ ] Possible third Step 3 run, not approved: the fixed rule names **last 4** (`--moe-last-n=4`, about $35). User's decision
-- [ ] LAST8's expert check FAIL: layer 15 experts 1 and 6 dead. Checkpoints kept (002000-014336), nothing investigated. User's decision
+- [x] Possible third Step 3 run: the fixed rule named last 4; the user declined (2026-12-21). Step 3 closed at $70.68
+- [ ] LAST8 checkpoint probe (approved 2026-12-21, about $0.50): when layer 15's experts 1 and 6 died, and whether their biases trade tokens. Then delete LAST8's intermediate checkpoints
 - [x] Step 3: MID8 and LAST8, their expert checks, then the rules: both lose to M4, tie with each other (entry "Step 3 done, rules applied")
 - [ ] Speed session C (moe-speed): stacked speed changes at depth 16, the FP8 shared-expert-only scope repeated, and depth 24 at the training batch of 524,288 tokens per step with peak memory recorded. About 2 h, about $8, cap $12. Runs after Step 3, once the bench commit and the user's go arrive.
 - [ ] User's decision on adopting the dispatch rewrite or the weight cache (a new pin would be needed)
@@ -715,6 +715,12 @@ Against M4 at the same step, LAST8 was behind by 0.0029 at 1k, 0.0043-0.0050 fro
 **Cost.** Middle-8 check 0.08 and its expert check 0.01; MID8 8.01 and its expert check 0.01; LAST8 7.98 and its expert check 0.01. Step 3: 16.10 GPU-hours, $70.68 of about $71.
 
 **GPU idle** from 20:24 UTC, nothing queued. Disk: /workspace 44% used.
+
+### 2026-12-21 21:51: User's decisions after Step 3
+
+1. **No last-4 run.** The third-run rule named last 4, and the user declined: the three points on the MoE-layers curve (0, 8 and 16 layers) already show its shape, and last 4 would include layer 15 again. **Step 3 is closed at $70.68.**
+2. **Approved: LAST8 checkpoint probe**, the same procedure as M4b's, about $0.50. For layer 15's experts 1 and 6 at every kept checkpoint (2,000 to 14,336): mean gate, token share, routing bias and contribution. When each died, and whether afterwards the two biases trade the unwanted tokens back and forth as M4b's experts 1 and 6 did. Then add it to the dead-expert limit and delete LAST8's intermediate checkpoints, keeping the final one.
+3. **Approved: speed session C** after the probe, on `moe-speed` at `bba54e2`. Budget about $9; stop and ask if heading past $12.
 
 ## Speed study
 
