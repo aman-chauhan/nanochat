@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | MID8 (MoE in layers 4-11) running since 04:23 UTC, 2026-12-21. Queued: its expert check, then LAST8 and its expert check, each only if the previous run exited 0 |
+| Current step | MID8 done (12:24 UTC, 2026-12-21; expert check PASS). LAST8 (MoE in layers 8-15) running since 12:24 UTC; its expert check follows. A third Step 3 run is not approved: the user decides |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 3.53 ($15.50). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 3.53 ($15.50). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3 so far: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02: 8.11 ($35.60 of about $71) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -92,7 +92,7 @@ Every finished run: one epoch, no resume, no crash, FA3 on, final `val_bpb` is t
 | LT | Dense, depth 20 | 42 | 4,550 | 4.77B | 483.10 | 8.05 | 0.741725 | 8.26 | 40.7 | n/a |
 | M4b | MoE | 1 | 14,336 | 7.52B | 489.89 | 8.16 | 0.735640 | 8.55 | 57.4 | 0.056 (14,300) |
 | LTb | Dense, depth 20 | 1 | 4,550 | 4.77B | 482.19 | 8.04 | 0.742129 | 8.25 | 40.7 | n/a |
-| MID8 | MoE, layers 4-11 | 42 | 14,336 | 7.52B | | | | | | |
+| MID8 | MoE, layers 4-11 | 42 | 14,336 | 7.52B | 458.53 | 7.64 | 0.742340 | 8.01 | 52.3 | 0.030 (14,300) |
 | LAST8 | MoE, layers 8-15 | 42 | 14,336 | 7.52B | | | | | | |
 
 MoE slowdown in full runs (median ms per step after step 10): M1 / D1 1.15x, M2 / D2 1.15x, M4 / DT 1.16x.
@@ -109,6 +109,8 @@ MoE slowdown in full runs (median ms per step after step 10): M1 / D1 1.15x, M2 
 | M4 vs LT, equal time | 0.0064 | Clearly better at M4's training time. LT trained 1.8% less time |
 | M4b vs LTb, equal time (seed 1) | 0.0065 | Clearly better at M4b's training time. LTb trained 1.6% less time |
 | M4 vs LT, average of two seeds | 0.0064 | **"M4 beats LT" stands** (rule fixed 04:27, 2026-12-20). The margin moved by 0.0001 between seeds |
+| MID8 vs M4, equal tokens | -0.0070 | **MID8 does not beat M4**: it is 0.0070 worse (margin = M4 - MID8 here, positive would favour MID8) |
+| MID8 vs dense(T), equal time | 0.0106 | Clearly better than the interpolated dense curve at MID8's 458.53 min (dense(T) = 0.752943, inside the D2-DT bracket). **Promising only** (Section 7): no dense run was trained for this time |
 | M4b vs DT (extra, not a decision) | 0.0156 | Above the threshold, but DT has no repeat, so DT's verdict stays as it is |
 
 **CORE** (too noisy to decide anything: seven identical upstream runs spanned 0.0165): M4 0.2365, DT 0.2324, LT 0.2211.
@@ -660,6 +662,27 @@ Command if approved: `python -m scripts.base_train $D16 $MOE --num-iterations=14
 Not covered by the rule: MID8 loses to M4 by more than 0.002 while LAST8 beats MID8 by 0.002 or more. In that case no candidate is named, and it goes to the user.
 
 LAST8 still follows MID8 as approved. Nothing else starts.
+
+### 2026-12-21 12:26: MID8 done, expert check PASS, LAST8 started
+
+**MID8** (MoE in layers 4-11), 04:24 to 12:24 UTC. Exit 0, FA3 on, epoch 1 throughout, no resume. Final `val_bpb` 0.742340 at step 14,336 (minimum is the same). Total training time 458.53 min (7.64 h); wall clock 8.01 h. Peak 52.3 GiB. Last imbalance 0.0296 (step 14,300).
+
+- Median step time 1,907.1 ms after step 10: 6.8% under M4's 2,046 ms, as expected from Step 0's numbers. The 100-step check's 4.4% was too low because its median included early steps. Training time 6.8% under M4's (458.53 vs 491.82 min). No step above 3 s (maximum 2,227 ms).
+- Against M4 at the same step, MID8 was behind by 0.0044 at 1k, 0.0092 at 4k (largest), then 0.0066-0.0071 from 5k to the end.
+
+**Expert check: PASS**, 0 FAIL, 0 WARN. Load CV 0.026 (validation) and 0.030 (training), worst layer 0.045; load per expert 0.94-1.07x the mean; weakest expert contribution 0.51x its layer's average; routed / shared output 0.77-1.29; bias flips up to 9.8%, near-ties up to 3.5%. Layers labelled 4-11. Report in run_records/expert_check/MID8. Intermediate checkpoints 002000-014000 deleted; 014336 kept.
+
+**Rules** (fixed 04:17, before any Step 3 run):
+
+- MID8 vs M4, equal tokens: 0.742340 vs 0.735353. MID8 is 0.0070 worse, so it **does not beat M4**. That is about 20 times the seed noise at this length (0.0003-0.0004).
+- MID8 vs dense at equal time: dense(458.53) = 0.773089 - 0.021880 x log2(458.53 / 211.53) / log2(490.10 / 211.53) = 0.752943, inside the D2-DT bracket. Margin 0.0106, above 0.002: **promising only**, since it is an interpolated curve.
+- Context, not a rule: LT (dense, depth 20) reached 0.741725 in 483.10 min, 0.0006 better than MID8 with 5% more time. M4 beat LT by 0.0064.
+
+**Possible third run** (entry "Possible third Step 3 run"): MID8 does not tie or beat M4, so that part of the last-12 condition is not met. The rest (MID8 beats LAST8 by at least 0.002 for last 12; MID8 and LAST8 tie for last 4) needs LAST8. Not approved; nothing started.
+
+**LAST8 started** 12:24 UTC from the chain: MID8 exited 0, pin check against `997dc75` clean, FA3 loads, GPU idle. Command: M4's plus `--moe-last-n=8` (confirmed in the process list; config shows `moe_last_n` 8, `moe_layers` ""). Step-0 `val_bpb` 3.171123, the same as every depth-16 run with seed 42. Step-0 training loss 10.397326, identical to Step 0's last-8 check (same seed and batch; that check logged no `val_bpb`). Expected about 7.6 h, to about 20:10 UTC.
+
+GPU-hours: middle-8 check 0.08 and its expert check 0.01; MID8 8.01 and its expert check 0.01. Step 3 so far 8.11 ($35.60 of about $71).
 
 ## Speed study
 
