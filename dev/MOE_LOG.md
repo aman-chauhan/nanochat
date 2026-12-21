@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | Step 3 closed ($70.68; last 4 declined). LAST8 checkpoint probe done. Now: speed session C (approved 2026-12-21) |
+| Current step | Step 3 closed ($70.68). Speed session C done (23:37 UTC, 2026-12-21). Next: the LAST8 layer-15 token check (approved, about $0.50), then nothing queued |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268` |
-| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 3.53 ($15.50). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50) |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.19 ($22.79; session C 1.66, $7.29). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -144,8 +144,8 @@ Limits of the gate result:
 - [x] Possible third Step 3 run: the fixed rule named last 4; the user declined (2026-12-21). Step 3 closed at $70.68
 - [x] LAST8 checkpoint probe: experts 1 and 6 of layer 15 were both dead by step 2,000; the two trade one block of about a quarter of the tokens. Intermediate checkpoints deleted
 - [x] Step 3: MID8 and LAST8, their expert checks, then the rules: both lose to M4, tie with each other (entry "Step 3 done, rules applied")
-- [ ] Speed session C (moe-speed): stacked speed changes at depth 16, the FP8 shared-expert-only scope repeated, and depth 24 at the training batch of 524,288 tokens per step with peak memory recorded. About 2 h, about $8, cap $12. Runs after Step 3, once the bench commit and the user's go arrive.
-- [ ] User's decision on adopting the dispatch rewrite or the weight cache (a new pin would be needed)
+- [x] Speed session C (moe-speed, `bba54e2`): done 2026-12-21, $7.29. The stack qualifies (C1, C2); FP8 scope shared-only at depth 16, everywhere at depth 24; depth 24 at the training batch 1.164x (stack, BF16)
+- [ ] User's decision on adopting the stack (fused + top1max + router_shared + compiled weight cache), or any of its parts (a new pin would be needed)
 - [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin). On `997dc75` it has 4 cases, all failing on the pod for the same reason; all 22 tests in `tests/test_step0.py` pass with the GPU hidden and setuptools added for the run
 - [ ] Exact resume: save the packing buffer in checkpoints (after the study)
 - [x] Section 9's wording in the proposal: back to "beyond normal rounding" (see Corrections)
@@ -749,11 +749,11 @@ Added to the dead-expert note in Known limits. LAST8's intermediate checkpoints 
 
 ## Speed study
 
-Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 3.53 h, $15.50.
+Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.19 h, $22.79.
 
 **Rule.** Reject any change that alters model outputs beyond normal rounding (Section 9). Bit-identity is sufficient but not required. Any change to code that dense also runs applies to dense too, and needs a new pin before Step 3.
 
-**Where it stands.** The dispatch rewrite and the weight cache both pass the rounding check. Neither is adopted; that is the user's decision. The rewrite saves about 42 ms per MoE step (2.0%), taking the slowdown from 1.160x to 1.137x. The cache barely moves the BF16 slowdown.
+**Where it stands.** The dispatch rewrite and the weight cache both pass the rounding check. Neither is adopted; that is the user's decision. The rewrite saves about 42 ms per MoE step (2.0%), taking the slowdown from 1.160x to 1.137x. The cache barely moves the BF16 slowdown. Session C: the stack of all of them (fused + top1max + router_shared + compiled cache) qualifies under rules C1 and C2 and takes the depth-16 slowdown from 1.163x (pinned) to 1.108x; at depth 24 and the training batch, from 1.222x (exact) to 1.164x. Not adopted; the user's decision.
 
 ### Prototype (recorded 2026-12-18 20:42)
 
@@ -849,6 +849,32 @@ Branch `moe-speed` at `31cd6d6` (the user's fix: `expert_loop` dropped; a failed
 
 - Depth 16: dense 1,712.9 ms, pinned MoE 1,990.6, exact 1,951.5. Exact minus dense is +238.5 ms. The routed and shared expert matmuls (325.5 + 282.3) are 56 ms more than dense's MLP (551.7). Then RMSNorm with fused gathers +37, optimizer +37, dispatch and combine +29, router matmuls +22, top-k +19, idle inside phases +19, expert weight casts +18, expert gradient accumulation +15, sort and count +11. Against the pinned code, exact removes about 30 ms of eager backward kernels and 9 ms of dispatch.
 - Depth 24: dense 1,285.4 ms, exact 1,677.4, so +392.0 ms. **The optimizer step is the largest single extra cost, +151 ms** (217.6 against 66.6): the MoE's extra parameters, over few tokens per step. Then expert matmuls +58 beyond dense's MLP, expert weight casts +58, expert gradient accumulation +50, pure dtype casts +26, idle inside phases +25.
+
+### Session C (2026-12-21, 21:57 to 23:37)
+
+Branch `moe-speed` at `bba54e2`; the local branch was 2 commits behind origin with none of its own, so it was pointed at `origin/moe-speed` as before. Session B's output folder was moved to `run_records/moe_speed_B2` first, so nothing of B's was overwritten. The five approved commands in order in one tmux session, then the two breakdowns. All exited 0. One failed item, an expected outcome: the stack at micro-batch 16, depth 24, ran out of memory. 1.66 h, $7.29 of about $9 (cap $12). Afterwards back on `small-scale-moe`, pin check against `997dc75` clean. Log `run_records/logs/speed_C.log`; outputs `run_records/moe_speed`; five archives in `run_records/speed_C_archives`, largest 26.4 MB (the depth-24 exact trace is 33.5 MB as gzip, so it was recompressed with xz: 17.1 MB).
+
+`stack` = fused + top1max + router_shared + compiled weight cache. Times are the mean of 2 processes' medians unless stated; spread = max - min.
+
+| Part | Headline |
+|---|---|
+| S1 rounding | Every candidate, the stack and all cache refreshes pass the rounding check and the fp32 accuracy check (stack worst 1.052x the pinned code's error, the router gradient; limit 1.10x). The stack's input gradient is 3.4e-03 against an envelope of 7.8e-04 and passes on the relative floor (3.9e-03), as `router_shared` did in B. `top1max` and `router_shared` route all 524,288 tokens as the pinned code does |
+| S2 determinism | Deterministic settings cost the pinned step +25.0% (2,079.5 to 2,600.1 ms; B: +22.9%). The pinned code repeats bit for bit. The stack is not bit-identical (same losses over 3 deterministic steps) and passes the 50-step fast path: weights 0.94x, loss 0.54x the pinned code's own divergence. Qualifies under rule C2 |
+| S3 depth 16 | MoE / dense: pinned 1.1625x, exact 1.1396x, stack 1.1079x. The stack saves 97.6 ms (4.7%) against the pinned step, 97.0 ms beyond the spread: rule C1 PASS. Against exact: 56.8 ms (2.8%). FP8: dense 1,654.5 ms; stack with FP8 everywhere 1.1896x, shared-only 1.1846x dense FP8. Peaks: dense 47.1 GiB, MoE BF16 57.2-57.4, stack FP8 everywhere 65.5, shared-only 54.2 |
+| S4 depth 24, training batch | 32 micro-steps of 8 x 2,048. Dense 5,180.3 ms; exact 1.2220x; stack 1.1642x (spread 17.0 ms). FP8: dense 4,537.7 ms; stack FP8 everywhere 1.2482x, shared-only 1.2837x. Peaks: dense 36.8 GiB, MoE 58.0-60.6 |
+| S5 depth 24, micro-batch 16 | 1 process, short. Dense fits: 5,017.3 ms (3.1% faster than at 8), peak 58.8 GiB. The stack ran out of memory (79.1 GiB in use, 196 MiB more asked), so no MoE / dense ratio |
+
+**Rules for session C** (fixed before any result):
+
+1. **The stack is adoptable.** Rule C1: rounding and fp32 accuracy PASS (1.052x), and it saves 4.7% of the pinned step, 97.0 ms beyond the larger spread (the bar is 1%, 20.8 ms). Rule C2: passes the fast path. Adoption needs a new pin and is the user's decision.
+2. **FP8 scope for MoE.** Depth 16: shared expert only, which beats FP8 everywhere by 8.3 ms, 4.6 ms beyond the larger spread. A small margin, but it is the rule. Depth 24: **FP8 everywhere**; shared-only is 160.9 ms slower.
+3. **Depth 24 at the training batch** (no pass or fail). BF16: exact 1.222x, against the estimate of about 1.23x; the stack 1.164x (not estimated; the estimate for exact with the cache was about 1.18x). FP8, MoE's better scope (everywhere, stack) against dense FP8: 1.248x. B's 1.304x at 131,072 tokens per step was inflated, as expected, by per-step costs spread over fewer tokens.
+4. **Micro-batch 16 at depth 24** (no pass or fail): dense fits (58.8 GiB) and is 3.1% faster; the stack does not fit, so MoE stays at micro-batch 8.
+
+**Trace breakdown** (kernel time per step, idle gaps between phases excluded):
+
+- Depth 16: dense 1,711.5 ms, stack 1,895.7, so +184.2 (exact was +238.5 in B). The breakdown script files part of the stack's merged router and shared-expert matmul under attention projections (+145.3 against dense; shared expert 142.8 against exact's 282.3 in B), so those are best read together: attention, routed and shared matmuls 909.6 ms against dense's attention and MLP 847.9, +61.7. Then RMSNorm +42.2, optimizer +38.5, idle inside phases +17.8, expert gradient accumulation +15.2, dispatch and combine +12.5, sort and count +11.1, dtype casts +7.7.
+- Depth 24 at the training batch: dense 4,981.6 ms, stack 5,786.7, so +805.1. Matmuls (attention, routed, shared against dense's attention and MLP) +203.5. Then **expert gradient accumulation +223.1**, optimizer +158.1, RMSNorm +107.1, pure dtype casts +101.9, idle inside phases +81.4, sort and count +67.4, dispatch and combine +29.8. The optimizer's extra cost is about the same per step as in B (+151 ms) but is now 2.7% of the step, not 9%.
 
 ## Corrections
 
