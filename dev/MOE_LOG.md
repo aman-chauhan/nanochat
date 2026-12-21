@@ -8,9 +8,9 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | "M4 beats LT" stands (average margin 0.0064 over two seeds). Speed bench session B done (attempt 2, 03:13 UTC, 2026-12-21). The GPU has been idle since 03:13 UTC. Waiting for the user: Step 3 design and the new pin |
-| Code commit | `e451268`, frozen since D1 started |
-| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 |
+| Current step | Step 3 approved (2026-12-21). Next: a 100-step check of the middle-8 command, then MID8 and LAST8, each followed by the expert check |
+| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268` |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 |
 | GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 3.53 ($15.50). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
@@ -30,7 +30,7 @@ The validity audit's short GPU use was not timed and is not included.
 
 | | |
 |---|---|
-| Code | `moe3` (`3a76bb9`) + tokenizer fix (`f7e6255`, from upstream `2ce972a`) + Step 0 options (`b484558`) + GPU profile (`e451268`) |
+| Code | `moe3` (`3a76bb9`) + tokenizer fix (`f7e6255`, from upstream `2ce972a`) + Step 0 options (`b484558`) + GPU profile (`e451268`). Step 3: + `--moe-layers` (`997dc75`) |
 | Branch | `small-scale-moe` on `aman-chauhan/nanochat` |
 | Hardware | RunPod, 1x H100 SXM |
 | Rate | $4.39 per hour |
@@ -54,6 +54,7 @@ The validity audit's short GPU use was not timed and is not included.
 - All runs: `--eval-every=1000 --save-every=2000 --core-metric-every=-1 --sample-every=-1`
 - Depth 16: `--depth=16 --device-batch-size=32 --total-batch-size=524288`; MoE adds `--num-experts=8 --top-k=1`
 - LT: `--depth=20 --device-batch-size=16 --total-batch-size=1048576`
+- Step 3: M4's flags plus `--moe-layers=4:12` (MID8) or `--moe-last-n=8` (LAST8)
 - BF16 and Flash Attention 3 for every run. `--fp8` was used only in the FP8 timing check and the speed study.
 
 **Seeds**
@@ -91,6 +92,8 @@ Every finished run: one epoch, no resume, no crash, FA3 on, final `val_bpb` is t
 | LT | Dense, depth 20 | 42 | 4,550 | 4.77B | 483.10 | 8.05 | 0.741725 | 8.26 | 40.7 | n/a |
 | M4b | MoE | 1 | 14,336 | 7.52B | 489.89 | 8.16 | 0.735640 | 8.55 | 57.4 | 0.056 (14,300) |
 | LTb | Dense, depth 20 | 1 | 4,550 | 4.77B | 482.19 | 8.04 | 0.742129 | 8.25 | 40.7 | n/a |
+| MID8 | MoE, layers 4-11 | 42 | 14,336 | 7.52B | | | | | | |
+| LAST8 | MoE, layers 8-15 | 42 | 14,336 | 7.52B | | | | | | |
 
 MoE slowdown in full runs (median ms per step after step 10): M1 / D1 1.15x, M2 / D2 1.15x, M4 / DT 1.16x.
 
@@ -132,10 +135,11 @@ Limits of the gate result:
 - [x] LTb, and the decision rule for M4 vs LT: "M4 beats LT" stands
 - [x] When M4b's layer 1 expert 1 died: between steps 4,000 and 6,000 (checkpoints 4,000, 6,000 and 14,336 kept)
 - [x] User's decision after M4b's expert check FAIL: keep M4b as it is and run LTb
-- [ ] User's decision on Step 3
+- [x] User's decision on Step 3: middle 8 and last 8 (2026-12-21)
+- [ ] Step 3: MID8 and LAST8, their expert checks, then the rules (entry "Step 3 approved, rules")
 - [ ] Speed session C (moe-speed): stacked speed changes at depth 16, the FP8 shared-expert-only scope repeated, and depth 24 at the training batch of 524,288 tokens per step with peak memory recorded. About 2 h, about $8, cap $12. Runs after Step 3, once the bench commit and the user's go arrive.
 - [ ] User's decision on adopting the dispatch rewrite or the weight cache (a new pin would be needed)
-- [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin)
+- [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin). On `997dc75` it has 4 cases, all failing on the pod for the same reason; all 22 tests in `tests/test_step0.py` pass with the GPU hidden and setuptools added for the run
 - [ ] Exact resume: save the packing buffer in checkpoints (after the study)
 - [x] Section 9's wording in the proposal: back to "beyond normal rounding" (see Corrections)
 - [x] Download 300 shards and retrain the tokenizer
@@ -611,6 +615,25 @@ Under the rule (stop only on a FAIL), LTb was not started. All of M4b's checkpoi
 **Rule change (user, 17:11 UTC, from now on including Step 3).** An expert-check FAIL no longer stops the queue. Log it, keep that run's checkpoints, and continue. Stop only if the run itself looks wrong (`val_bpb`, a crash, a resume).
 
 **Known limit added** (user's wording) under Open items and known limits: aux-loss-free balancing hides dead experts.
+
+### 2026-12-21 04:17: Step 3 approved, rules
+
+Recorded before any Step 3 run.
+
+- **Approved by the user:** two partial-MoE runs at M4's length, middle 8 (MID8) and last 8 (LAST8), about $71. Stop and ask if heading past $80. This replaces the proposal's "last 4 + last 8"; the proposal is updated locally with the user's agreement.
+- **Why layers 4-11.** Chosen after seeing the expert checks of M1, M2, M4 and M4b, not before: layers 0-2 had the load imbalance and the dead or weak experts (M4b's dead expert in layer 1, M4's 0.15x expert in layer 2), layers 4-11 were the healthiest (routed output 0.65-0.96x the shared expert's), and layers 14-15 had weak routed output (0.07-0.28x).
+- **Code.** New pin `997dc75`, the user's commit: `--moe-layers=start:end` puts MoE in layers start to end-1 and dense MLPs elsewhere; with the default (empty) the model is built as before. `git diff --stat e451268 997dc75 -- '*.py'` shows only `nanochat/gpt.py`, `scripts/base_train.py` and `tests/test_step0.py`. `tests/test_step0.py`: 22 passed with the GPU hidden and setuptools added for the run (`uv run --no-sync --with`, environment unchanged); with the GPU visible, the 4 `test_every_parameter_trains` cases fail for the known environment reason. From now on the pin check is against `997dc75`.
+
+**Rules**
+
+- **Commands.** Both runs use M4's exact command: `$D16 $MOE --num-iterations=14336` (seed 42, default data order, device batch 32, 524,288 tokens per step, everything else as M4), plus `--moe-layers=4:12` (MID8) or `--moe-last-n=8` (LAST8). Nothing else changes.
+- **Against M4, equal tokens.** Final `val_bpb` of each run against M4's 0.735353.
+- **Against dense, equal time.** The proposal's Step 3 section gives no method, so this one is fixed now. Dense's value at a partial run's total training time T comes from the dense curve: final `val_bpb` of the separately trained depth-16 dense runs with seed 42 and default data order, against their total training time. Interpolate linearly in log2(T) between the two runs that bracket T, expected to be D2 (211.53 min, 0.773089) and DT (490.10 min, 0.751209): dense(T) = 0.773089 - 0.021880 x log2(T / 211.53) / log2(490.10 / 211.53), about 0.0181 per doubling. If T is outside the bracket, extrapolate from the nearest pair and say so. Margin = dense(T) - the run's `val_bpb`. Under Section 7's table for partial models, beating the interpolated curve is "promising only"; "demonstrated" would need a dense run trained for T, which is not in the approved plan.
+- **Threshold 0.002.** Below it is a tie, and a tie counts as "does not beat". MID8 vs LAST8: a difference under 0.002 means "placement made no measurable difference".
+- **One seed per run.** Seed noise at this length, from the repeats: 0.0003 (M4 vs M4b) and 0.0004 (LT vs LTb).
+- **Expert checks.** After each run, on its final checkpoint. A FAIL is logged, the run's checkpoints are kept, and the queue continues. Otherwise only final checkpoints are kept.
+- **Order.** A 100-step check of the MID8 command (Step 0's partial-check settings: no evaluation, checkpoint deleted after the expert-check label test), then MID8, its expert check, LAST8, its expert check. One GPU job at a time, pin check against `997dc75` clean before each.
+- **Step-0 match.** Step 0's last-8 check ran without evaluation, so it has no step-0 `val_bpb`. It logged the step-0 training loss, 10.397326 (seed 42, same batch); LAST8's step-0 loss is compared with it.
 
 ## Speed study
 
