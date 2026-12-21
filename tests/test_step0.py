@@ -35,6 +35,29 @@ def test_moe_goes_in_the_last_n_layers(last_n, expected):
     assert [isinstance(b.mlp, MoE) for b in model.transformer.h] == [bool(e) for e in expected]
     assert len(model.moe_routers()) == sum(expected)
 
+@pytest.mark.parametrize("spec,expected", [("1:3", [0, 1, 1, 0]), ("0:4", [1, 1, 1, 1]), ("3:4", [0, 0, 0, 1])])
+def test_moe_layers_puts_moe_in_the_range(spec, expected):
+    model = build(moe_layers=spec, **MOE)
+    assert [isinstance(b.mlp, MoE) for b in model.transformer.h] == [bool(e) for e in expected]
+    assert len(model.moe_routers()) == sum(expected)
+
+def test_moe_layers_default_leaves_every_layer_as_before():
+    # The default must build exactly today's models (M4 and the partial runs stay valid)
+    for kwargs in (MOE, dict(moe_last_n=2, **MOE), dict(num_experts=0)):
+        a, b = build(**kwargs), build(moe_layers="", **kwargs)
+        assert [type(x.mlp) for x in a.transformer.h] == [type(x.mlp) for x in b.transformer.h]
+        sa, sb = a.state_dict(), b.state_dict()
+        assert sa.keys() == sb.keys() and all(torch.equal(sa[k], sb[k]) for k in sa)
+
+def test_full_size_middle_8_matches_last_8():
+    def meta(**kwargs):
+        with torch.device("meta"):
+            return GPT(GPTConfig(n_layer=16, n_head=8, n_kv_head=8, n_embd=1024, **kwargs))
+    mid, last = meta(moe_layers="4:12", **MOE), meta(moe_last_n=8, **MOE)
+    assert [b.mlp.__class__ for b in mid.transformer.h][4:12] == [MoE] * 8
+    assert mid.estimate_flops() == last.estimate_flops()
+    assert mid.num_scaling_params() == last.num_scaling_params()
+
 def test_no_experts_means_dense_everywhere():
     assert all(isinstance(b.mlp, MLP) for b in build(num_experts=0, moe_last_n=2).transformer.h)
 
@@ -49,10 +72,10 @@ def test_full_size_partial_models_keep_compute_matched():
         assert partial.estimate_flops() == pytest.approx(dense.estimate_flops(), rel=1e-3)
         assert partial.num_scaling_params()["total"] - dense.num_scaling_params()["total"] == extra_full * n // 16
 
-@pytest.mark.parametrize("last_n", [1, 2, -1])
-def test_every_parameter_trains(last_n):
+@pytest.mark.parametrize("layers", [dict(moe_last_n=1), dict(moe_last_n=2), dict(moe_last_n=-1), dict(moe_layers="1:3")])
+def test_every_parameter_trains(layers):
     torch._dynamo.reset() # the compile limit is per process, a real run trains one model per process
-    model = build(moe_last_n=last_n, **MOE)
+    model = build(**layers, **MOE)
     optimizer = model.setup_optimizer()
     for group in optimizer.param_groups:
         group["lr"] *= 0.05 # no warmup here

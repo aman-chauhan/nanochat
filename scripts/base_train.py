@@ -58,6 +58,7 @@ parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding 
 parser.add_argument("--num-experts", type=int, default=0, help="MoE: number of routed experts (0 = dense MLP)")
 parser.add_argument("--top-k", type=int, default=2, help="MoE: active routed experts per token")
 parser.add_argument("--moe-last-n", type=int, default=-1, help="MoE: use MoE only in the last N layers, dense MLP in the rest (-1 = all layers)")
+parser.add_argument("--moe-layers", type=str, default="", help="MoE: 'start:end' puts MoE only in layers start..end-1 (0-based), dense MLP elsewhere; not with --moe-last-n")
 parser.add_argument("--moe-balance-coeff", type=float, default=1e-3, help="MoE: expert bias update speed for aux-loss-free balancing (DeepSeekV3's gamma). At 1e-3 the d16 sweep showed imbalance growing with num_experts (CV 0.16/0.40/1.27 at e8/e16/e32)")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
@@ -88,6 +89,12 @@ parser.add_argument("--model-tag", type=str, default=None, help="override model 
 args = parser.parse_args()
 assert args.moe_last_n == -1 or 1 <= args.moe_last_n <= args.depth, f"--moe-last-n must be -1 or between 1 and --depth ({args.depth})"
 assert args.moe_last_n == -1 or args.num_experts > 0, "--moe-last-n needs --num-experts > 0"
+if args.moe_layers:
+    from nanochat.gpt import parse_moe_layers
+    _start, _end = parse_moe_layers(args.moe_layers)
+    assert 0 <= _start < _end <= args.depth, f"--moe-layers must be 'start:end' with 0 <= start < end <= --depth ({args.depth})"
+    assert args.moe_last_n == -1, "--moe-layers and --moe-last-n can't be used together"
+    assert args.num_experts > 0, "--moe-layers needs --num-experts > 0"
 assert args.data_seed >= -1, "--data-seed must be -1 (default order) or >= 0"
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
@@ -148,7 +155,7 @@ def build_model_meta(depth):
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
-        num_experts=args.num_experts, top_k=args.top_k, moe_last_n=args.moe_last_n,
+        num_experts=args.num_experts, top_k=args.top_k, moe_last_n=args.moe_last_n, moe_layers=args.moe_layers,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -261,7 +268,7 @@ orig_model = model # original, uncompiled model, for saving raw model state_dict
 # MoE routing does arithmetic on tensor-valued counts (histc -> cumsum offsets); this dynamo
 # flag lets torch.compile trace through it without graph breaks (harmless for dense models)
 torch._dynamo.config.capture_scalar_outputs = True
-# The Muon step compiles once per distinct matrix shape. Partial MoE (--moe-last-n) has 8 shapes, exactly
+# The Muon step compiles once per distinct matrix shape. Partial MoE (--moe-last-n, --moe-layers) has 8 shapes, exactly
 # PyTorch's default limit, and exceeding it is an error. Leave some headroom.
 torch._dynamo.config.recompile_limit = 16
 model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe

@@ -42,11 +42,21 @@ class GPTConfig:
     num_experts: int = 0         # number of routed experts
     top_k: int = 2               # active routed experts per token
     moe_last_n: int = -1         # use MoE only in the last N layers, dense MLP in the rest (-1 = all layers)
+    moe_layers: str = ""         # "start:end": MoE only in layers start..end-1 (0-based), dense elsewhere. Overrides moe_last_n; "" = unused
 
     def is_moe_layer(self, layer_idx):
         if self.num_experts == 0:
             return False
+        if self.moe_layers:
+            start, end = parse_moe_layers(self.moe_layers)
+            return start <= layer_idx < end
         return self.moe_last_n == -1 or layer_idx >= self.n_layer - self.moe_last_n
+
+
+def parse_moe_layers(spec):
+    """'4:12' -> (4, 12): layers 4 to 11."""
+    start, end = spec.split(":")
+    return int(start), int(end)
 
 
 def norm(x):
