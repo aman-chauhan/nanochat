@@ -90,6 +90,7 @@ python -m scripts.moe_speed_bench --part=determinism      # targeted determinism
 python -m scripts.moe_speed_bench --part=steps            # full steps for every candidate, 2 processes each (~40 min)
 python -m scripts.moe_speed_bench --part=fp8-layers [--depth=24]   # FP8 cost per layer type (~30-40 min)
 python -m scripts.moe_speed_bench --part=fp8-experts      # FP8 routed experts, d16 and d24 (~10-25 min)
+python -m scripts.moe_speed_bench --part=stack-steps [--depth=24 --tokens-per-step=524288]   # all accepted changes together, FP8 scope (~35-50 min)
 python -m scripts.moe_speed_bench --smoke --part=...      # tiny shapes on CPU, plumbing only
 python dev/moe_trace_breakdown.py [--n-embd 1536] trace_dense.json.gz trace_exact.json.gz   # step split by kernel role
 python -m pytest tests/test_moe_permute.py tests/test_weight_cache.py tests/test_moe_speed_bench.py tests/test_fp8_experts.py

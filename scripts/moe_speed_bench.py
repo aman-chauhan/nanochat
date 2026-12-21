@@ -76,8 +76,9 @@ from nanochat.moe import ExpertGroup, MoE, Permute, TopKRouter, run_experts_for_
 from nanochat.weight_cache import cast
 
 VARIANTS = ("reference", "exact", "fused")                  # the dispatch part
-CANDIDATES = ("top1max", "router_shared")    # plan A7, each on top of exact. expert_loop was dropped after session B
-                                             # attempt 1: outside torch.compile it ran out of memory at d16, batch 32
+CANDIDATES = ("top1max", "router_shared", "stack") # plan A7, each on top of exact. expert_loop was dropped after session B
+                                             # attempt 1: outside torch.compile it ran out of memory at d16, batch 32.
+                                             # stack (session C): fused + top1max + router_shared together
 ALL_VARIANTS = VARIANTS + CANDIDATES
 PROFILED_STEPS = 2
 # Per depth: device batch, warm-up and timed steps. Depth 24 MoE at device batch 16 would need about
@@ -86,7 +87,10 @@ DEPTH_DEFAULTS = {16: dict(device_batch_size=32, warmup=11, timed=30),
                   24: dict(device_batch_size=8, warmup=6, timed=12),
                   2: dict(device_batch_size=1, warmup=1, timed=2)} # depth 2: CPU plumbing tests only
 SEQ_LEN = {2: 256} # CPU tests; every GPU depth trains at 2048
-ACCUM = 8 # micro-steps per optimizer step at every depth, as in the depth-16 study runs
+ACCUM = 8 # default micro-steps per optimizer step, as in the depth-16 study runs (524,288 tokens at depth 16)
+# Set from the command line (--device-batch-size, --tokens-per-step). Unlike session B's override, a non-default
+# value shows in the file names, so results at different batches never overwrite each other.
+OVERRIDES = {"device_batch_size": None, "tokens_per_step": None}
 FP8_SCOPES = ("none", "all", "attention", "shared", "mlp", "lm_head")
 
 
@@ -97,14 +101,19 @@ def model_shape(depth):
 
 
 def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off", rep=0, device_batch_size=None,
-           deterministic=False):
+           deterministic=False, tokens_per_step=None):
     """One training configuration for a worker. fp8: "none", "all" (base_train --fp8), or a comma list of
-    FP8_SCOPES to convert only those Linear layers. rep numbers repeat processes."""
+    FP8_SCOPES to convert only those Linear layers. rep numbers repeat processes. tokens_per_step sets the
+    micro-steps (accum); by default it is ACCUM micro-steps of the device batch."""
     d = DEPTH_DEFAULTS[depth]
     assert fp8 in ("none", "all") or all(x in FP8_SCOPES[2:] for x in fp8.split(",")), fp8
+    dbs = device_batch_size or OVERRIDES["device_batch_size"] or d["device_batch_size"]
+    micro = dbs * SEQ_LEN.get(depth, 2048)
+    tokens = tokens_per_step or OVERRIDES["tokens_per_step"] or ACCUM * micro
+    assert tokens % micro == 0, f"tokens per step {tokens} is not a multiple of the micro-batch {micro}"
     return dict(variant=variant, depth=depth, fp8=fp8, fp8_experts=fp8_experts, cache=cache, rep=rep,
-                device_batch_size=device_batch_size or d["device_batch_size"], warmup=d["warmup"], timed=d["timed"],
-                deterministic=deterministic)
+                device_batch_size=dbs, warmup=d["warmup"], timed=d["timed"], deterministic=deterministic,
+                accum=tokens // micro)
 
 
 def config_tag(c):
@@ -112,6 +121,10 @@ def config_tag(c):
     parts = [c["variant"]]
     if c["depth"] != 16:
         parts.append(f"d{c['depth']}")
+    if c["device_batch_size"] != DEPTH_DEFAULTS[c["depth"]]["device_batch_size"]:
+        parts.append(f"dbs{c['device_batch_size']}")
+    if c.get("accum", ACCUM) != ACCUM:
+        parts.append(f"tok{c['accum'] * c['device_batch_size'] * SEQ_LEN.get(c['depth'], 2048) // 1024}k")
     if c["fp8"] == "all":
         parts.append("fp8")
     elif c["fp8"] != "none":
@@ -235,12 +248,44 @@ def router_shared_forward(self, x):
     return output.view(B, S, D)
 
 
+def stack_forward(self, x):
+    """Session C: the three accepted changes together. Fused dispatch and combine (Permute both ways), top-1 by
+    argmax, and the router's logits from the shared expert's first matmul. If the shared expert is FP8 that matmul
+    can't take the router's rows, so the router keeps its own matmul (still argmax, still fused)."""
+    from nanochat.fp8 import Float8Linear
+    se, r = self.shared_expert, self.router
+    B, S, D = x.shape
+    x_flat = x.view(-1, D)
+    if isinstance(se.w_up, Float8Linear):
+        top_scores, selected_experts, num_tokens_per_expert = route_from_logits(r, r.gate(x_flat), argmax=True)
+        shared_output = se(x_flat)
+    else:
+        hidden = se.w_up.weight.shape[0]
+        w = torch.cat([cast(se.w_up, "weight", x_flat.dtype), cast(r.gate, "weight", x_flat.dtype)])
+        up = F.linear(x_flat, w)
+        top_scores, selected_experts, num_tokens_per_expert = route_from_logits(r, up[:, hidden:], argmax=True)
+        shared_output = se.w_down(F.relu(up[:, :hidden]).square())
+    order = torch.argsort(selected_experts.view(-1), stable=True)
+    inverse = torch.empty_like(order)
+    inverse[order] = torch.arange(order.numel(), device=order.device)
+    scores_sorted = Permute.apply(top_scores.view(-1), order, inverse)
+    x_slots = x_flat if self.top_k == 1 else x_flat.unsqueeze(1).expand(-1, self.top_k, -1).reshape(-1, D)
+    routed_input = Permute.apply(x_slots, order, inverse)
+    routed_output = self.experts(routed_input, num_tokens_per_expert)
+    routed_output = routed_output * scores_sorted.unsqueeze(-1).to(routed_output.dtype)
+    combined = Permute.apply(routed_output, inverse, order)
+    output = combined if self.top_k == 1 else combined.view(B * S, self.top_k, D).sum(dim=1)
+    output = output + shared_output
+    return output.view(B, S, D)
+
+
 # variant: (MoE.forward, TopKRouter.forward, ExpertGroup.forward)
 PARTS = {"reference": (reference_forward, ROUTER_PINNED, EXPERTS_PINNED),
          "exact": (MoE.forward, ROUTER_PINNED, EXPERTS_PINNED),
          "fused": (fused_forward, ROUTER_PINNED, EXPERTS_PINNED),
          "top1max": (MoE.forward, router_top1max, EXPERTS_PINNED),
-         "router_shared": (router_shared_forward, ROUTER_PINNED, EXPERTS_PINNED)}
+         "router_shared": (router_shared_forward, ROUTER_PINNED, EXPERTS_PINNED),
+         "stack": (stack_forward, router_top1max, EXPERTS_PINNED)}
 
 
 def use(variant, forced=False):
@@ -257,7 +302,7 @@ def use(variant, forced=False):
 def shapes(smoke, depth=16):
     if smoke:
         return dict(device="cpu", n_layer=2, n_embd=128, n_head=2, B=2, S=64, vocab=None, dtype=torch.float32, depth=depth)
-    return dict(device="cuda", **model_shape(depth), B=DEPTH_DEFAULTS[depth]["device_batch_size"], S=2048, vocab=None,
+    return dict(device="cuda", **model_shape(depth), B=OVERRIDES["device_batch_size"] or DEPTH_DEFAULTS[depth]["device_batch_size"], S=2048, vocab=None,
                 dtype=torch.bfloat16, depth=depth)
 
 
@@ -777,7 +822,7 @@ def build_training(c):
     if cache != "off" or c["fp8_experts"]:
         weight_cache.refresh_after_each_step(optimizer, orig_model)
     loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, device_batch_size, seq, split="train", device=device)
-    accum = ACCUM
+    accum = c.get("accum", ACCUM)
     state = {"batch": next(loader)}
 
     def train_step(step, split=False):
@@ -865,8 +910,10 @@ def worker_step(c, out_dir, profile_steps):
     _, train_step = build_training(c)
     warmup, timed = c["warmup"], c["timed"]
     ms = [train_step(s)[0] for s in range(warmup + timed)][warmup:]
+    gib = lambda f: round(f() / 2**30, 2) if torch.cuda.is_available() else None
     result = dict(config=c, ms_per_step=statistics.median(ms), ms_min=min(ms), ms_max=max(ms),
-                  tokens_per_step=ACCUM * c["device_batch_size"] * SEQ_LEN.get(c["depth"], 2048))
+                  tokens_per_step=c.get("accum", ACCUM) * c["device_batch_size"] * SEQ_LEN.get(c["depth"], 2048),
+                  peak_allocated_gib=gib(torch.cuda.max_memory_allocated), peak_reserved_gib=gib(torch.cuda.max_memory_reserved))
     if profile_steps:
         activities = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if torch.cuda.is_available() else [])
         with profile(activities=activities, record_shapes=True) as prof:
@@ -939,11 +986,11 @@ def dump(obj, path):
         json.dump(obj, f, indent=2)
 
 
-STEP_KEYS = ("config", "ms_per_step", "ms_runs", "spread", "tokens_per_step")
+STEP_KEYS = ("config", "ms_per_step", "ms_runs", "spread", "tokens_per_step", "peak_allocated_gib", "peak_reserved_gib")
 
 
 def step_summary(st):
-    return {k: (v if failed(v) else {kk: v[kk] for kk in STEP_KEYS}) for k, v in st.items()}
+    return {k: (v if failed(v) else {kk: v[kk] for kk in STEP_KEYS if kk in v}) for k, v in st.items()}
 
 
 def time_configs(configs, args, reps=None, profile=True, save=None):
@@ -960,6 +1007,8 @@ def time_configs(configs, args, reps=None, profile=True, save=None):
             res["ms_runs"] = [x["ms_per_step"] for x in runs]
             res["ms_per_step"] = statistics.mean(res["ms_runs"])
             res["spread"] = max(res["ms_runs"]) - min(res["ms_runs"])
+            peaks = [x.get("peak_allocated_gib") for x in runs]
+            res["peak_allocated_gib"] = max(peaks) if None not in peaks else None
         except WorkerFailed as e:
             res = {"config": c, "failed": str(e)}
         out[config_tag(c)] = res
@@ -1217,9 +1266,10 @@ def run_fp8_experts_part(args, sh):
         if r.get("best"):
             print(f"    Accuracy vs the bar: {'PASS' if r['accuracy_pass'] else 'FAIL'}  ("
                   + ", ".join(f"{n} {r[r['best']]['error'][n] / r['float8linear_error'][n]:.2f}x" for n in r["float8linear_error"]) + ")")
-            frac = f", {r['predicted_fraction']:.1%} of the {r['moe_fp8_step_ms']:.0f} ms MoE FP8 step" if "predicted_fraction" in r else \
+            frac = f", {abs(r['predicted_fraction']):.1%} of the {r['moe_fp8_step_ms']:.0f} ms MoE FP8 step" if "predicted_fraction" in r else \
                    " (run --part=fp8-layers at this depth first for the fraction)"
-            print(f"    Predicted saving: {r['predicted_saving_ms_per_step']:+.1f} ms per step{frac}")
+            ps = r["predicted_saving_ms_per_step"]
+            print(f"    Predicted effect on the step: FP8 experts would {'save' if ps > 0 else 'COST'} {abs(ps):.1f} ms per step{frac}")
     print(f"  Rule C3 (depth 24: saving at least {FP8X_SAVING:.0%} and accuracy PASS): {'PASS' if report['c3_pass'] else 'not met'}")
     if "d24_full_steps" in report:
         print("  Full depth-24 steps, MoE with FP8 Linear layers: " + ", ".join(
@@ -1227,11 +1277,85 @@ def run_fp8_experts_part(args, sh):
 
 
 # -----------------------------------------------------------------------------
+# Part "stack-steps" (session C): the accepted changes together, FP8 scope, and depth 24 at the training batch
+
+SCOPE_RULE = "shared-only FP8 is recommended for MoE at this depth if its step beats FP8 everywhere by more than the larger spread"
+
+
+def stack_configs(d, short=False):
+    """(configs to profile, configs not profiled). The stack always runs with the compiled weight cache."""
+    stack = lambda fp8="none": config("stack", depth=d, fp8=fp8, cache="compiled")
+    if short:
+        return [config("dense", depth=d), stack()], []
+    profiled = [config("dense", depth=d)] + ([config("reference", depth=d)] if d == 16 else []) + [config("exact", depth=d), stack()]
+    return profiled, [config("dense", depth=d, fp8="all"), stack("all"), stack("shared")]
+
+
+def run_stack_steps_part(args, sh):
+    d = args.depth
+    profiled, plain = stack_configs(d, getattr(args, "short", False))
+    name = config_tag(config("dense", depth=d))[len("dense"):] + ("_short" if getattr(args, "short", False) else "")
+    path, st = os.path.join(args.out_dir, f"report_stack_steps{name}.json"), {}
+    def save(out):
+        st.update(out)
+        dump(step_summary(st), path)
+    time_configs(profiled, args, save=save)
+    time_configs(plain, args, profile=False, save=save)
+    get = lambda c: st[config_tag(c)]
+    c0 = profiled[0]
+    print(f"\nStacked changes (session C), depth {d}: {c0['accum']} micro-steps of {c0['device_batch_size']} x "
+          f"{SEQ_LEN.get(d, 2048)} tokens = {c0['accum'] * c0['device_batch_size'] * SEQ_LEN.get(d, 2048):,} tokens per step. "
+          f"{args.reps} processes each (mean of medians, spread = max - min). stack = fused + top1max + router_shared"
+          " + compiled weight cache; with an FP8 shared expert the router keeps its own matmul.")
+    dense = {f: get(config("dense", depth=d, fp8=f)) for f in ("none", "all") if config_tag(config("dense", depth=d, fp8=f)) in st}
+    for c in profiled + plain:
+        r = get(c)
+        nm = config_tag(c)
+        if failed(r):
+            print(f"  {nm:<40}failed: {r['failed']}")
+            continue
+        base = dense.get("none" if c["fp8"] == "none" else "all")
+        ratio = "" if c["variant"] == "dense" or base is None or failed(base) else f"{r['ms_per_step'] / base['ms_per_step']:.4f}x dense" + ("" if c["fp8"] == "none" else " FP8")
+        peak = "" if r.get("peak_allocated_gib") is None else f"peak {r['peak_allocated_gib']:.1f} GiB"
+        print(f"  {nm:<40}{r['ms_per_step']:9.1f} ms  spread {r['spread']:5.1f}  {ratio:<18} {peak}")
+    def vs(a, b, label):
+        ra, rb = st.get(config_tag(a)), st.get(config_tag(b))
+        if ra is None or rb is None or failed(ra) or failed(rb):
+            return
+        saving = rb["ms_per_step"] - ra["ms_per_step"]
+        beyond = saving - max(ra["spread"], rb["spread"])
+        print(f"  {label}: {saving:+.1f} ms ({saving / rb['ms_per_step']:+.1%}); beyond the larger spread by {beyond:+.1f} ms"
+              + (f" -> rule C1 {'PASS' if beyond >= ADOPT_SAVING * rb['ms_per_step'] else 'not met'}" if "pinned" in label else ""))
+    stack = lambda fp8="none": config("stack", depth=d, fp8=fp8, cache="compiled")
+    vs(stack(), config("reference", depth=d), "stack saves against the pinned code")
+    vs(stack(), config("exact", depth=d), "stack saves against exact")
+    vs(stack("shared"), stack("all"), "FP8 shared expert only, against FP8 everywhere (stack)")
+    a, b = st.get(config_tag(stack("shared"))), st.get(config_tag(stack("all")))
+    if a and b and not failed(a) and not failed(b):
+        rec = b["ms_per_step"] - a["ms_per_step"] > max(a["spread"], b["spread"])
+        print(f"  Rule ({SCOPE_RULE}): {'shared-only' if rec else 'FP8 everywhere'}")
+
+
+# -----------------------------------------------------------------------------
 # Part "determinism" (plan A6, B1): a measuring tool, never used for training
 
 DIVERGENCE_FACTOR = 2.0 # fast path: a change may diverge from the pinned code by at most 2x the pinned code's own divergence
 FAST_PATH_STEPS = 50
-DETERMINISM_CANDIDATES = [("exact", "off"), ("fused", "off"), ("exact", "compiled")] + [(v, "off") for v in CANDIDATES]
+DETERMINISM_CANDIDATES = [("exact", "off"), ("fused", "off"), ("exact", "compiled")] + [(v, "off") for v in CANDIDATES] \
+    + [("stack", "compiled")]
+
+
+def candidate_label(v, cache):
+    return v + ("" if cache == "off" else f"_cache-{cache}")
+
+
+def select_candidates(spec):
+    """--candidates: keep only these labels, in DETERMINISM_CANDIDATES' order; an unknown label is an error."""
+    wanted = spec.split(",")
+    keep = [vc for vc in DETERMINISM_CANDIDATES if candidate_label(*vc) in wanted]
+    known = {candidate_label(*vc) for vc in DETERMINISM_CANDIDATES}
+    assert not set(wanted) - known, f"unknown candidates {sorted(set(wanted) - known)}; known: {sorted(known)}"
+    return keep
 
 
 def worker_survey(c):
@@ -1260,7 +1384,7 @@ def divergence(a, b):
 def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
     """Each item is attempted on its own: a failed worker is recorded and the rest still run; the report is
     rewritten after every item, so a crash keeps what was already measured."""
-    label = lambda v, cache: v + ("" if cache == "off" else f"_cache-{cache}")
+    label = candidate_label
     depth = args.depth
     path = os.path.join(args.out_dir, f"report_determinism_d{depth}.json")
     rep = {"fast_steps": fast_steps, "det": {}, "fast": {}}
@@ -1355,9 +1479,12 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
 
 def main():
     p = argparse.ArgumentParser(description="Speed checks for the MoE dispatch rewrite and the weight cache")
-    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism", "steps", "fp8-layers", "fp8-experts"],
-                   default="dispatch")
-    p.add_argument("--device-batch-size", type=int, default=None, help="override the depth's default (e.g. after an out-of-memory error)")
+    p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism", "steps", "fp8-layers", "fp8-experts",
+                                      "stack-steps"], default="dispatch")
+    p.add_argument("--device-batch-size", type=int, default=None, help="override the depth's default (e.g. after an out-of-memory error); shows in file names")
+    p.add_argument("--tokens-per-step", type=int, default=None, help="tokens per optimizer step (sets the micro-steps); shows in file names")
+    p.add_argument("--short", action="store_true", help="stack-steps: dense and stack only (BF16)")
+    p.add_argument("--candidates", type=str, default=None, help="determinism: comma list of labels to test, e.g. stack_cache-compiled")
     p.add_argument("--smoke", action="store_true", help="tiny shapes on CPU: verify and layer timing only")
     p.add_argument("--out-dir", type=str, default="run_records/moe_speed")
     p.add_argument("--reps", type=int, default=2, help="timing processes per configuration")
@@ -1378,8 +1505,10 @@ def main():
         return worker_step(json.loads(args.config), args.out_dir, not args.no_profile)
 
     os.makedirs(args.out_dir, exist_ok=True)
-    if args.device_batch_size:
-        DEPTH_DEFAULTS[args.depth]["device_batch_size"] = args.device_batch_size
+    OVERRIDES.update(device_batch_size=args.device_batch_size, tokens_per_step=args.tokens_per_step)
+    if args.candidates:
+        global DETERMINISM_CANDIDATES
+        DETERMINISM_CANDIDATES = select_candidates(args.candidates)
     torch._dynamo.config.capture_scalar_outputs = True # as base_train
     sh = shapes(args.smoke, args.depth)
     if not args.smoke and not torch.cuda.is_available():
@@ -1396,6 +1525,8 @@ def main():
         return run_fp8_layers_part(args, sh)
     if args.part == "fp8-experts":
         return run_fp8_experts_part(args, sh)
+    if args.part == "stack-steps":
+        return run_stack_steps_part(args, sh)
     report = {"verify": verify(sh)}
     if not args.smoke:
         report["verify"].update(verify_training())

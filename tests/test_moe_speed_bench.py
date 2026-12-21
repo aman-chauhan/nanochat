@@ -6,6 +6,7 @@ python -m pytest tests/test_moe_speed_bench.py -v
 import importlib.util
 
 import pytest
+import torch
 
 from scripts.moe_speed_bench import classify_with_casts
 
@@ -198,6 +199,63 @@ def test_determinism_part_end_to_end_on_cpu(tmp_path, monkeypatch):
     assert r["det_repeatable"] and r["det"]["exact"]["identical"]
     assert r["fast_control"]["max"]["weights"] == 0 and r["fast"]["exact"]["passed"]
     assert set(r["cost_ms"]) == {"reference_d2", "reference_d2_det"} and isinstance(r["survey"]["warnings"], list)
+
+
+def test_session_c_tags_and_micro_steps(monkeypatch):
+    import scripts.moe_speed_bench as b
+    c = b.config("exact", depth=24, tokens_per_step=524288)
+    assert c["accum"] == 32 and b.config_tag(c) == "exact_d24_tok512k"
+    c = b.config("stack", depth=24, device_batch_size=16, tokens_per_step=524288, cache="compiled")
+    assert c["accum"] == 16 and b.config_tag(c) == "stack_d24_dbs16_tok512k_cache-compiled"
+    assert b.config("exact")["accum"] == b.ACCUM and b.config_tag(b.config("exact")) == "exact" # depth 16 unchanged
+    monkeypatch.setitem(b.OVERRIDES, "device_batch_size", 4) # session B's fallback now gets its own file name
+    assert b.config_tag(b.config("exact", depth=24)) == "exact_d24_dbs4"
+    with pytest.raises(AssertionError):
+        b.config("exact", depth=24, tokens_per_step=100000)
+
+
+def test_select_candidates():
+    import scripts.moe_speed_bench as b
+    assert b.select_candidates("stack_cache-compiled") == [("stack", "compiled")]
+    assert b.select_candidates("stack,exact") == [("exact", "off"), ("stack", "off")]
+    with pytest.raises(AssertionError):
+        b.select_candidates("stack_cache-eager")
+
+
+def test_stack_routes_like_top1max_and_matches_exact_closely():
+    # Same routes as top1max; outputs and gradients as close to exact's as the separate changes were
+    import scripts.moe_speed_bench as b
+    sh = b.shapes(True)
+    m = b.make_layer(sh, seed=3)
+    x = torch.randn(sh["B"], sh["S"], sh["n_embd"], generator=torch.Generator().manual_seed(1))
+    g = torch.randn_like(x)
+    outs = {}
+    for v in ("exact", "top1max", "stack"):
+        b.use(v)
+        xi = x.clone().requires_grad_()
+        y = m(xi)
+        y.backward(g)
+        flat = xi.detach().view(-1, x.shape[-1])
+        outs[v] = (y.detach(), xi.grad.clone(), b.route_from_logits(m.router, m.router.gate(flat), argmax=(v != "exact"))[1])
+        m.zero_grad(set_to_none=True)
+    b.use("exact")
+    assert torch.equal(outs["stack"][2], outs["top1max"][2])
+    assert torch.allclose(outs["stack"][0], outs["exact"][0], rtol=1e-4, atol=1e-5)
+    assert torch.allclose(outs["stack"][1], outs["exact"][1], rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
+def test_stack_steps_part_end_to_end(tmp_path):
+    # BF16 stack with the compiled cache, and the FP8 shared-expert fallback, through real training steps on CPU
+    import json
+    import scripts.moe_speed_bench as b
+    class Args:
+        out_dir, reps, no_profile, depth, short = str(tmp_path), 1, True, 2, False
+    b.run_stack_steps_part(Args, None)
+    r = json.loads((tmp_path / "report_stack_steps_d2.json").read_text())
+    tags = {"dense_d2", "exact_d2", "stack_d2_cache-compiled", "dense_d2_fp8", "stack_d2_fp8_cache-compiled", "stack_d2_fp8-shared_cache-compiled"}
+    assert set(r) == tags and all(not b.failed(v) and v["ms_per_step"] > 0 for v in r.values())
+    assert all("peak_allocated_gib" in v for v in r.values())
 
 
 def test_a_failed_worker_is_recorded_and_the_part_goes_on(tmp_path, monkeypatch):

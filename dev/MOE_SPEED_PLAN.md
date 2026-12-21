@@ -70,6 +70,28 @@ Matmul work grows with tokens x in x out; quantization work with tokens x (in + 
 
 Scaling the d16 measurement, FP8 experts might save 4-6% of the MoE step at d24, against about 1% at d16. Rough, built on the heuristic of gap 2; B5 and B6 measure it. This assumes the iso-FLOP design carries over: finer experts (more, smaller, top-k > 1) would narrow them and weaken FP8.
 
+## Session C (after Step 3; about 2 h, about $9; cap $12)
+
+Session B left four things open. Each of the five changes was timed alone, and `fused` and `router_shared` replace the same function, so the combination was never measured. The FP8 scope result at depth 16 (shared expert only beating FP8 everywhere, with `lm_head` costing 36 ms) came from single processes. And depth 24 ran at 131,072 tokens per step, a quarter of the depth-16 batch. That inflated MoE's costs that scale with parameters rather than tokens (optimizer +151 ms, expert weight casts +58 ms, expert gradient accumulation +50 ms). Peak memory wasn't recorded, so whether a larger micro-batch fits at depth 24 is unknown.
+
+New in the bench: `stack` = fused + top1max + router_shared. It always runs with the compiled weight cache here; with an FP8 shared expert the router keeps its own matmul, because the merged matmul needs BF16 weights. Also new: `--tokens-per-step`, a device-batch override that shows in file names, peak memory in every step file, `--part=stack-steps`, and `--candidates` for the determinism part.
+
+| Order | Command (`python -m scripts.moe_speed_bench ...`) | What it does | Minutes |
+|---|---|---|---|
+| S1 | `--part=rounding` | Rounding and fp32 accuracy checks, now including `stack` | 2 |
+| S2 | `--part=determinism --candidates=stack_cache-compiled` | Survey, cost, 3 deterministic steps and the 50-step fast path for the stack with the compiled cache | 25 |
+| S3 | `--part=stack-steps` | Depth 16, 2 processes each: dense, pinned, exact, stack (BF16, profiled); dense FP8, stack with FP8 everywhere, stack with FP8 on the shared expert only | 35 |
+| S4 | `--part=stack-steps --depth=24 --tokens-per-step=524288` | The same at depth 24 with 32 micro-steps of 8 sequences (no pinned) | 50 |
+| S5 | `--part=stack-steps --depth=24 --tokens-per-step=524288 --device-batch-size=16 --reps=1 --short` | Dense and stack at micro-batch 16 (16 micro-steps). Out of memory is recorded, not fatal | 10 |
+| S6 | `python dev/moe_trace_breakdown.py` on S3's dense and stack traces, and S4's with `--n-embd 1536` | Where the remaining time goes | 0 |
+
+**Rules for session C** (fixed 2026-12-21, before any session C result):
+
+1. **The stack is adoptable** (for a future pin or an upstream change) if it passes rule C1 (rounding check, at most 1.10x the pinned code's fp32 error, and at least 1% of the pinned step saved beyond the larger spread at depth 16) and rule C2 (the fast path, or bit-identity under deterministic training). The pieces were each ruled on in B and are not ruled on again.
+2. **FP8 scope for MoE:** at each depth, FP8 on the shared expert only is recommended if its step beats FP8 everywhere by more than the larger of their two spreads; otherwise FP8 everywhere.
+3. **Depth 24 at the training batch** has no pass or fail. Report MoE / dense for BF16, and for MoE's better FP8 scope against dense with FP8 everywhere. Compare with the estimate made from B's breakdown before this session: about 1.23x for exact without the cache, about 1.18x with it (the stack was not estimated).
+4. **Micro-batch 16 at depth 24** has no pass or fail: report whether it fits (peak memory) and MoE / dense.
+
 ## Status
 
 | Item | State |
@@ -82,6 +104,8 @@ Scaling the d16 measurement, FP8 experts might save 4-6% of the MoE step at d24,
 | A8: steps part, trace idle gaps and differences | Done, `c2385ca` |
 | B, attempt 1 (2026-12-20, 23:26-23:43 UTC) | Stopped in B1 after 16.6 min ($1.22): `expert_loop` ran out of memory. The part ended at the first failure and its report is written only at the end, so five finished candidates' results were lost; worker output was hidden. Measured before the crash: determinism costs the pinned step 24% (2,080 to 2,585 ms), and the pinned code repeats bit for bit over 3 deterministic steps. The rerun of the failing step alone took 51 s ($0.06) |
 | Bench fixes after attempt 1 | `expert_loop` dropped. Every worker writes `logs/<name>.log`, and a failure prints its last lines. A failed item is recorded in the report and the part goes on. Reports are rewritten after every item |
-| B, attempt 2 | Needs the user's go; about $13 of the $14 is left |
+| B, attempt 2 (2026-12-21, about 00:58-03:13 UTC) | Done; session B cost $11.15 in total. All five changes pass rules C1 and C2. Rule C3 is not met: the FP8 expert block is slower than BF16 at both depths. Depth 24 ran at 131,072 tokens per step, which inflates MoE's per-step costs. Headlines in MOE_LOG (Speed study) |
+| Session C bench changes | Done (this commit). Tested on CPU only |
+| Session C | After Step 3; needs the user's go |
 
 Everything in A was tested on CPU only, where FP8 matmuls are emulated and timings mean nothing. B is the first real measurement.
