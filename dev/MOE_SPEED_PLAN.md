@@ -33,7 +33,7 @@ Goal: close the gaps in what the speed branch has measured, settle the bit-ident
 7. **Speed candidates** as bench variants:
    - top-1 by `max` instead of `topk` (up to about 15 ms; routing must come out identical)
    - the router's 8 outputs computed inside the shared expert's first matmul, which reads the same input; with the weight cache the combined weight is built once per step (up to about 20 ms)
-   - an expert loop: ordinary matmuls per expert instead of the grouped kernel, to test whether its 15% penalty can be beaten (one host sync per layer)
+   - ~~an expert loop: ordinary matmuls per expert instead of the grouped kernel~~ Dropped after session B attempt 1: it runs outside `torch.compile` (a graph break per layer), kept more activations, and ran out of memory at d16, batch 32 (73 of 79 GiB in use, 8 GiB more asked in the first backward). A smaller batch would make its timing incomparable, and its host sync per layer made it the weakest candidate anyway
    - the fused combine (exists; passed the rounding check)
 8. **Trace analysis:** idle gaps inside each phase, and dense vs MoE once a dense trace exists.
 
@@ -45,7 +45,7 @@ Re-estimated after building A: the fast-path check needs 9 runs of 50 steps, and
 |---|---|---|---|
 | B1 | `--part=determinism` | Survey, cost, deterministic 3-step checks, 50-step fast-path check, rule C2 | 45 |
 | B2 | `--part=rounding` | Rounding and fp32 accuracy checks for every candidate and the cache; route agreement | 15 |
-| B3 | `--part=steps` | d16 full steps, 2 processes each: dense, pinned, exact, fused, top1max, router_shared, expert_loop, cache; traces | 40 |
+| B3 | `--part=steps` | d16 full steps, 2 processes each: dense, pinned, exact, fused, top1max, router_shared, cache; traces | 40 |
 | B4 | `--part=fp8-layers` | FP8 per layer type, d16 | 30 |
 | B5 | `--part=fp8-layers --depth=24` | Same at d24 (dense and MoE, BF16 and FP8 baselines included) | 40 |
 | B6 | `--part=fp8-experts` | FP8 experts layer benchmark, d16 and d24; rule C3; full d24 steps only if it passes | 10-25 |
@@ -80,6 +80,8 @@ Scaling the d16 measurement, FP8 experts might save 4-6% of the MoE step at d24,
 | A3: FP8 per layer type | Done, `5ac3ed6` |
 | A4: FP8 experts prototype and benchmark | Done, `697553d` |
 | A8: steps part, trace idle gaps and differences | Done, `c2385ca` |
-| B | After LTb and the M4b checkpoint check; needs the user's go and budget |
+| B, attempt 1 (2026-12-20, 23:26-23:43 UTC) | Stopped in B1 after 16.6 min ($1.22): `expert_loop` ran out of memory. The part ended at the first failure and its report is written only at the end, so five finished candidates' results were lost; worker output was hidden. Measured before the crash: determinism costs the pinned step 24% (2,080 to 2,585 ms), and the pinned code repeats bit for bit over 3 deterministic steps. The rerun of the failing step alone took 51 s ($0.06) |
+| Bench fixes after attempt 1 | `expert_loop` dropped. Every worker writes `logs/<name>.log`, and a failure prints its last lines. A failed item is recorded in the report and the part goes on. Reports are rewritten after every item |
+| B, attempt 2 | Needs the user's go; about $13 of the $14 is left |
 
 Everything in A was tested on CPU only, where FP8 matmuls are emulated and timings mean nothing. B is the first real measurement.

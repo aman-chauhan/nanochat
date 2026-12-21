@@ -200,6 +200,35 @@ def test_determinism_part_end_to_end_on_cpu(tmp_path, monkeypatch):
     assert set(r["cost_ms"]) == {"reference_d2", "reference_d2_det"} and isinstance(r["survey"]["warnings"], list)
 
 
+def test_a_failed_worker_is_recorded_and_the_part_goes_on(tmp_path, monkeypatch):
+    # Session B attempt 1 lost five finished results when one candidate crashed. Now: the failure is recorded with
+    # its last error line, its log is kept, the other items still run, and the report is written.
+    import json
+    import scripts.moe_speed_bench as b
+    monkeypatch.setattr(b, "DETERMINISM_CANDIDATES", [("fused", "off"), ("exact", "off")])
+    monkeypatch.setenv(b.FAIL_TAG_ENV, b.config_tag(b.config("fused", depth=2, deterministic=True)))
+    class Args:
+        out_dir, reps, no_profile, depth = str(tmp_path), 1, True, 2
+    b.run_determinism_part(Args, None, fast_steps=3)
+    r = json.loads((tmp_path / "report_determinism_d2.json").read_text())
+    assert "forced failure" in r["det"]["fused"]["failed"]
+    assert r["det"]["exact"]["identical"] and r["fast"]["fused"]["passed"] and r["fast"]["exact"]["passed"]
+    logs = list((tmp_path / "logs").glob("train_hash_fused_d2_det*.log"))
+    assert len(logs) == 1 and "Traceback" in logs[0].read_text()
+
+
+def test_time_configs_records_a_failure_and_saves_after_each_config(tmp_path, monkeypatch):
+    import scripts.moe_speed_bench as b
+    bad, good = b.config("top1max", depth=2), b.config("reference", depth=2)
+    monkeypatch.setenv(b.FAIL_TAG_ENV, b.config_tag(bad))
+    class Args:
+        out_dir, reps, no_profile, depth = str(tmp_path), 1, True, 2
+    saved = []
+    st = b.time_configs([bad, good], Args, save=lambda out: saved.append(dict(out)))
+    assert b.failed(st[b.config_tag(bad)]) and st[b.config_tag(good)]["ms_per_step"] > 0
+    assert len(saved) == 2 and b.failed(saved[0][b.config_tag(bad)])
+
+
 @pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
 def test_smoke_fp8_experts_part(tmp_path):
     # Plan A4 plumbing on CPU (emulated FP8): both alignments run, errors stay within the Float8Linear bar

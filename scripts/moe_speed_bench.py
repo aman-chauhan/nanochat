@@ -76,7 +76,8 @@ from nanochat.moe import ExpertGroup, MoE, Permute, TopKRouter, run_experts_for_
 from nanochat.weight_cache import cast
 
 VARIANTS = ("reference", "exact", "fused")                  # the dispatch part
-CANDIDATES = ("top1max", "router_shared", "expert_loop")    # plan A7, each on top of exact
+CANDIDATES = ("top1max", "router_shared")    # plan A7, each on top of exact. expert_loop was dropped after session B
+                                             # attempt 1: outside torch.compile it ran out of memory at d16, batch 32
 ALL_VARIANTS = VARIANTS + CANDIDATES
 PROFILED_STEPS = 2
 # Per depth: device batch, warm-up and timed steps. Depth 24 MoE at device batch 16 would need about
@@ -234,19 +235,12 @@ def router_shared_forward(self, x):
     return output.view(B, S, D)
 
 
-def experts_loop(self, x, num_tokens_per_expert):
-    """Ordinary matmuls per expert instead of one grouped kernel (one host sync per layer)."""
-    dtype = torch.bfloat16 if x.is_cuda else x.dtype
-    return run_experts_for_loop(cast(self, "w_up", dtype), cast(self, "w_down", dtype), x, num_tokens_per_expert)
-
-
 # variant: (MoE.forward, TopKRouter.forward, ExpertGroup.forward)
 PARTS = {"reference": (reference_forward, ROUTER_PINNED, EXPERTS_PINNED),
          "exact": (MoE.forward, ROUTER_PINNED, EXPERTS_PINNED),
          "fused": (fused_forward, ROUTER_PINNED, EXPERTS_PINNED),
          "top1max": (MoE.forward, router_top1max, EXPERTS_PINNED),
-         "router_shared": (router_shared_forward, ROUTER_PINNED, EXPERTS_PINNED),
-         "expert_loop": (MoE.forward, ROUTER_PINNED, experts_loop)}
+         "router_shared": (router_shared_forward, ROUTER_PINNED, EXPERTS_PINNED)}
 
 
 def use(variant, forced=False):
@@ -890,32 +884,87 @@ def worker_step(c, out_dir, profile_steps):
         json.dump(result, f, indent=2)
 
 
+class WorkerFailed(RuntimeError):
+    """A worker process exited with an error. The message has its name, exit code and last error line."""
+
+
+FAIL_TAG_ENV = "MOE_BENCH_FAIL_TAG" # tests only: a worker whose config tag equals this value fails at start
+
+
 def run_worker(kind, c, out_dir="run_records/moe_speed", steps=3, profile=False, label=None):
     """Run one worker in its own process (fresh compile and allocator). kind "step" returns its step_*.json,
-    "train_hash" the hash and losses it prints."""
+    "train_hash" the hash and losses it prints. Its stderr and stdout go to out_dir/logs/<name>.log; on failure
+    the last lines are printed and WorkerFailed is raised, so the calling part can record it and go on."""
     cmd = [sys.executable, "-m", "scripts.moe_speed_bench", f"--worker={kind}", f"--config={json.dumps(c)}",
            f"--out-dir={out_dir}", f"--steps={steps}"] + ([] if profile else ["--no-profile"]) + ([f"--label={label}"] if label else [])
+    name = f"{kind}_{config_tag(c)}" + (f"_{label}" if label else "") + (f"_{steps}steps" if kind == "train_hash" else "")
+    os.makedirs(os.path.join(out_dir, "logs"), exist_ok=True)
+    log = os.path.join(out_dir, "logs", name + ".log")
+    t0 = time.time()
+    with open(log, "w") as f:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=f, text=True)
+    with open(log) as f:
+        err = f.read().splitlines()
+    with open(log, "a") as f:
+        f.write("\n--- stdout ---\n" + r.stdout)
+    if r.returncode != 0:
+        tail = err[-25:] or r.stdout.splitlines()[-25:]
+        print(f"  FAILED {name} (exit {r.returncode}, {time.time() - t0:.0f} s); log {log}; last lines:\n"
+              + "\n".join("    " + l for l in tail), flush=True)
+        last = next((l for l in reversed(tail) if l.strip()), "")
+        raise WorkerFailed(f"{name}: exit {r.returncode}: {last.strip()[:300]}")
     if kind in ("train_hash", "survey"):
-        r = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        return json.loads(r.stdout.strip().splitlines()[-1])
-    subprocess.run(cmd, check=True)
-    with open(os.path.join(out_dir, f"step_{config_tag(c)}.json")) as f:
-        return json.load(f)
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+    else:
+        with open(os.path.join(out_dir, f"step_{config_tag(c)}.json")) as f:
+            out = json.load(f)
+    print(f"  done {name} ({time.time() - t0:.0f} s)" + (f": {out['ms_per_step']:.1f} ms per step" if kind == "step" else ""), flush=True)
+    return out
 
 
-def time_configs(configs, args, reps=None, profile=True):
+def attempt(fn):
+    """Run one bench item; a failed worker becomes {"failed": message} instead of ending the part."""
+    try:
+        return fn()
+    except WorkerFailed as e:
+        return {"failed": str(e)}
+
+
+def failed(r):
+    return isinstance(r, dict) and "failed" in r
+
+
+def dump(obj, path):
+    with open(path, "w") as f:
+        json.dump(obj, f, indent=2)
+
+
+STEP_KEYS = ("config", "ms_per_step", "ms_runs", "spread", "tokens_per_step")
+
+
+def step_summary(st):
+    return {k: (v if failed(v) else {kk: v[kk] for kk in STEP_KEYS}) for k, v in st.items()}
+
+
+def time_configs(configs, args, reps=None, profile=True, save=None):
     """Full-step timing, each config in `reps` separate processes; only the first is profiled.
-    Returns {tag: result} with ms_per_step = mean of the processes' medians and spread = max - min."""
+    Returns {tag: result} with ms_per_step = mean of the processes' medians and spread = max - min.
+    A config whose worker fails becomes {"config", "failed"} and the rest still run; save(out) after each config."""
     reps = reps or args.reps
     out = {}
     for c in configs:
-        runs = [run_worker("step", dict(c, rep=r), args.out_dir, profile=profile and r == 0 and not args.no_profile)
-                for r in range(reps)]
-        res = dict(runs[0])
-        res["ms_runs"] = [x["ms_per_step"] for x in runs]
-        res["ms_per_step"] = statistics.mean(res["ms_runs"])
-        res["spread"] = max(res["ms_runs"]) - min(res["ms_runs"])
+        try:
+            runs = [run_worker("step", dict(c, rep=r), args.out_dir, profile=profile and r == 0 and not args.no_profile)
+                    for r in range(reps)]
+            res = dict(runs[0])
+            res["ms_runs"] = [x["ms_per_step"] for x in runs]
+            res["ms_per_step"] = statistics.mean(res["ms_runs"])
+            res["spread"] = max(res["ms_runs"]) - min(res["ms_runs"])
+        except WorkerFailed as e:
+            res = {"config": c, "failed": str(e)}
         out[config_tag(c)] = res
+        if save:
+            save(out)
     return out
 
 
@@ -928,23 +977,27 @@ ADOPT_SAVING = 0.01 # C1 timing: a change must save at least 1% of the pinned st
 def run_steps_part(args, sh):
     d = args.depth
     cfgs = [config(v, depth=d) for v in ("dense",) + ALL_VARIANTS] + [config("exact", depth=d, cache="compiled")]
-    st = time_configs(cfgs, args)
-    with open(os.path.join(args.out_dir, f"report_steps_d{d}.json"), "w") as f:
-        json.dump({k: {kk: v[kk] for kk in ("config", "ms_per_step", "ms_runs", "spread", "tokens_per_step")} for k, v in st.items()}, f, indent=2)
+    path = os.path.join(args.out_dir, f"report_steps_d{d}.json")
+    st = time_configs(cfgs, args, save=lambda out: dump(step_summary(out), path))
     tag_of = lambda v, cache="off": config_tag(config(v, depth=d, cache=cache))
     dense, ref = st[tag_of("dense")], st[tag_of("reference")]
+    tokens = next((r["tokens_per_step"] for r in st.values() if not failed(r)), 0)
     print(f"\nFull training steps, depth {d}, {args.reps} processes each (mean of medians, spread = max - min), "
-          f"{ref['tokens_per_step']:,} tokens per step.")
+          f"{tokens:,} tokens per step.")
     print(f"  C1 timing: saves at least {ADOPT_SAVING:.0%} of the pinned step beyond the larger spread.")
     print(f"  {'version':<26}{'ms':>9}{'spread':>8}{'MoE/dense':>11}{'vs pinned':>11}   C1 timing")
     for v, cache in [("dense", "off")] + [(v, "off") for v in ALL_VARIANTS] + [("exact", "compiled")]:
         r = st[tag_of(v, cache)]
         name = v + ("" if cache == "off" else f" + cache ({cache})")
-        saving = ref["ms_per_step"] - r["ms_per_step"]
-        verdict = "" if v in ("dense", "reference") else \
+        if failed(r):
+            print(f"  {name:<26}failed: {r['failed']}")
+            continue
+        vs_ref = v not in ("dense", "reference") and not failed(ref)
+        saving = ref["ms_per_step"] - r["ms_per_step"] if vs_ref else 0.0
+        verdict = "" if not vs_ref else \
             ("PASS" if saving - max(ref["spread"], r["spread"]) >= ADOPT_SAVING * ref["ms_per_step"] else "not met")
-        ratio = "" if v == "dense" else f"{r['ms_per_step'] / dense['ms_per_step']:.4f}x"
-        delta = "" if v in ("dense", "reference") else f"{-saving:+.1f}"
+        ratio = "" if v == "dense" or failed(dense) else f"{r['ms_per_step'] / dense['ms_per_step']:.4f}x"
+        delta = f"{-saving:+.1f}" if vs_ref else ""
         print(f"  {name:<26}{r['ms_per_step']:>9.1f}{r['spread']:>8.1f}{ratio:>11}{delta:>11}   {verdict}")
     print(f"  Traces: {args.out_dir}/trace_*.json.gz (first process of each); split them with dev/moe_trace_breakdown.py.")
 
@@ -959,21 +1012,34 @@ def run_fp8_layers_part(args, sh):
     d = args.depth
     base = [config(m, depth=d, fp8=f) for m in FP8_ABLATION for f in ("none", "all")]
     single = [config(m, depth=d, fp8=f) for m in FP8_ABLATION for f in FP8_ABLATION[m]]
-    st = time_configs(base, args)                                   # repeats and profiles for the baselines
-    st.update(time_configs(single, args, reps=1, profile=False))    # one process per single layer type
-    with open(os.path.join(args.out_dir, f"report_fp8_layers_d{d}.json"), "w") as f:
-        json.dump({k: {kk: v[kk] for kk in ("config", "ms_per_step", "ms_runs", "spread", "tokens_per_step")} for k, v in st.items()}, f, indent=2)
-    ms = lambda m, f: st[config_tag(config(m, depth=d, fp8=f))]["ms_per_step"]
-    print(f"\nFP8 by layer type, depth {d}, ms per step ({st[config_tag(base[0])]['tokens_per_step']:,} tokens). "
-          "Negative = FP8 saves time.")
+    path, st = os.path.join(args.out_dir, f"report_fp8_layers_d{d}.json"), {}
+    def save(out):
+        st.update(out)
+        dump(step_summary(st), path)
+    time_configs(base, args, save=save)                                  # repeats and profiles for the baselines
+    time_configs(single, args, reps=1, profile=False, save=save)         # one process per single layer type
+    def ms(m, f):
+        r = st[config_tag(config(m, depth=d, fp8=f))]
+        return None if failed(r) else r["ms_per_step"]
+    def show(m, f, none):
+        v = ms(m, f)
+        return "failed" if v is None or none is None else f"{v - none:+8.1f} ms ({v / none - 1:+.1%})"
+    tokens = next((r["tokens_per_step"] for r in st.values() if not failed(r)), 0)
+    print(f"\nFP8 by layer type, depth {d}, ms per step ({tokens:,} tokens). Negative = FP8 saves time.")
     for m, label in (("dense", "Dense"), ("exact", "MoE")):
         none = ms(m, "none")
-        print(f"  {label}: BF16 {none:.1f} ms (spread {st[config_tag(config(m, depth=d))]['spread']:.1f})")
+        if none is None:
+            print(f"  {label}: BF16 failed: {st[config_tag(config(m, depth=d))]['failed']}")
+        else:
+            print(f"  {label}: BF16 {none:.1f} ms (spread {st[config_tag(config(m, depth=d))]['spread']:.1f})")
         for f in FP8_ABLATION[m]:
-            print(f"    FP8 {f:<10} {ms(m, f) - none:+8.1f} ms ({ms(m, f) / none - 1:+.1%})")
-        sum_single = sum(ms(m, f) - none for f in FP8_ABLATION[m])
-        print(f"    FP8 all        {ms(m, 'all') - none:+8.1f} ms ({ms(m, 'all') / none - 1:+.1%}); single types summed {sum_single:+.1f} ms")
-    print(f"  MoE / dense: BF16 {ms('exact', 'none') / ms('dense', 'none'):.4f}x, FP8 {ms('exact', 'all') / ms('dense', 'all'):.4f}x")
+            print(f"    FP8 {f:<10} {show(m, f, none)}")
+        singles = [ms(m, f) for f in FP8_ABLATION[m]]
+        summed = f"{sum(v - none for v in singles):+.1f} ms" if none is not None and None not in singles else "n/a"
+        print(f"    FP8 all        {show(m, 'all', none)}; single types summed {summed}")
+    vals = [ms(m, f) for m in ("exact", "dense") for f in ("none", "all")]
+    if None not in vals:
+        print(f"  MoE / dense: BF16 {vals[0] / vals[2]:.4f}x, FP8 {vals[1] / vals[3]:.4f}x")
 
 
 # -----------------------------------------------------------------------------
@@ -1068,8 +1134,10 @@ def fp8_experts_case(sh, iters):
             run = experts_run(m, x, go, counts, True, backend_fp8)
             out[key] = dict(ms=median_ms(run, iters), error=err(run()),
                             refresh_ms=median_ms(lambda: weight_cache.refresh(m), iters))
-        except RuntimeError as e: # e.g. the kernel wanting aligned groups
-            out[key] = dict(failed=str(e).split("\n")[0][:200])
+        except Exception as e: # e.g. the kernel wanting aligned groups
+            out[key] = dict(failed=f"{type(e).__name__}: " + str(e).split("\n")[0][:200])
+            if not cpu:
+                torch.cuda.empty_cache()
         finally:
             fp8_experts.ALIGN = None
     # the accuracy bar: a Float8Linear pair (the shared expert, tensorwise, as base_train --fp8) on the same tokens
@@ -1096,11 +1164,20 @@ def fp8_experts_case(sh, iters):
 
 
 def run_fp8_experts_part(args, sh):
-    report = {}
+    report, path = {}, os.path.join(args.out_dir, "report_fp8_experts.json")
     depths = (sh["depth"],) if args.smoke else (16, 24)
     for d in depths:
         shp = sh if args.smoke else shapes(False, d)
-        r = fp8_experts_case(shp, iters=2 if args.smoke else 20)
+        try:
+            r = fp8_experts_case(shp, iters=2 if args.smoke else 20)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            report[f"d{d}"] = {"failed": f"{type(e).__name__}: " + str(e).split("\n")[0][:300]}
+            dump(report, path)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            continue
         best = min((k for k in ("fp8_align0", "fp8_align16") if "ms" in r[k]), key=lambda k: r[k]["ms"], default=None)
         r["best"] = best
         if best:
@@ -1114,17 +1191,20 @@ def run_fp8_experts_part(args, sh):
                 moe_fp8 = layers[config_tag(config("exact", depth=d, fp8="all"))]["ms_per_step"]
                 r["moe_fp8_step_ms"], r["predicted_fraction"] = moe_fp8, r["predicted_saving_ms_per_step"] / moe_fp8
         report[f"d{d}"] = r
+        dump(report, path)
     d24 = report.get("d24", {})
     report["c3_pass"] = bool(d24.get("accuracy_pass") and d24.get("predicted_fraction", 0) >= FP8X_SAVING)
     if report["c3_pass"] and not args.smoke:
         st = time_configs([config("exact", depth=24, fp8="all"), config("exact", depth=24, fp8="all", fp8_experts=True)], args)
-        report["d24_full_steps"] = {k: v["ms_per_step"] for k, v in st.items()}
-    with open(os.path.join(args.out_dir, "report_fp8_experts.json"), "w") as f:
-        json.dump(report, f, indent=2)
+        report["d24_full_steps"] = {k: (v if failed(v) else v["ms_per_step"]) for k, v in st.items()}
+    dump(report, path)
 
     print("\nFP8 routed experts (plan A4). Expert block of one layer, compiled forward + backward, one micro-step:")
     for d in depths:
         r = report[f"d{d}"]
+        if failed(r):
+            print(f"  depth {d}: failed: {r['failed']}")
+            continue
         print(f"  depth {d}: {r['tokens']:,} tokens, expert hidden {r['hidden']}")
         print(f"    BF16 (pinned)       {r['bf16_ms']:8.3f} ms   error {max(r['bf16_error'].values()):.1e}")
         for k in ("fp8_align0", "fp8_align16"):
@@ -1142,7 +1222,8 @@ def run_fp8_experts_part(args, sh):
             print(f"    Predicted saving: {r['predicted_saving_ms_per_step']:+.1f} ms per step{frac}")
     print(f"  Rule C3 (depth 24: saving at least {FP8X_SAVING:.0%} and accuracy PASS): {'PASS' if report['c3_pass'] else 'not met'}")
     if "d24_full_steps" in report:
-        print("  Full depth-24 steps, MoE with FP8 Linear layers: " + ", ".join(f"{k} {v:.1f} ms" for k, v in report["d24_full_steps"].items()))
+        print("  Full depth-24 steps, MoE with FP8 Linear layers: " + ", ".join(
+            f"{k} failed: {v['failed']}" if failed(v) else f"{k} {v:.1f} ms" for k, v in report["d24_full_steps"].items()))
 
 
 # -----------------------------------------------------------------------------
@@ -1177,55 +1258,97 @@ def divergence(a, b):
 
 
 def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
+    """Each item is attempted on its own: a failed worker is recorded and the rest still run; the report is
+    rewritten after every item, so a crash keeps what was already measured."""
     label = lambda v, cache: v + ("" if cache == "off" else f"_cache-{cache}")
     depth = args.depth
-    rep = {"survey": run_worker("survey", config("reference", depth=depth), args.out_dir)}
+    path = os.path.join(args.out_dir, f"report_determinism_d{depth}.json")
+    rep = {"fast_steps": fast_steps, "det": {}, "fast": {}}
+    save = lambda: dump(rep, path)
+    rep["survey"] = attempt(lambda: run_worker("survey", config("reference", depth=depth), args.out_dir))
+    save()
     # cost of determinism on the pinned code's step
     t = time_configs([config("reference", depth=depth), config("reference", depth=depth, deterministic=True)], args, reps=1, profile=False)
-    rep["cost_ms"] = {k: v["ms_per_step"] for k, v in t.items()}
+    rep["cost_ms"] = {k: (v if failed(v) else v["ms_per_step"]) for k, v in t.items()}
+    save()
     # deterministic training: is the pinned code repeatable? If so, is each change bit-identical to it?
-    det = lambda v, cache="off": run_worker("train_hash", config(v, depth=depth, cache=cache, deterministic=True), args.out_dir, steps=3)
+    det = lambda v, cache="off": attempt(lambda: run_worker("train_hash", config(v, depth=depth, cache=cache, deterministic=True),
+                                                            args.out_dir, steps=3))
     loss_diff = lambda a, b: max(abs(x - y) for x, y in zip(a["losses"], b["losses"]))
     r1, r2 = det("reference"), det("reference")
-    rep["det_repeatable"], rep["det_control_loss_diff"], rep["det"] = r1["hash"] == r2["hash"], loss_diff(r1, r2), {}
+    if failed(r1) or failed(r2):
+        rep["det_repeatable"], rep["det_control_failed"] = None, (r1 if failed(r1) else r2)["failed"]
+    else:
+        rep["det_repeatable"], rep["det_control_loss_diff"] = r1["hash"] == r2["hash"], loss_diff(r1, r2)
+    save()
     if rep["det_repeatable"]:
         for v, cache in DETERMINISM_CANDIDATES:
             r = det(v, cache)
-            rep["det"][label(v, cache)] = dict(identical=r["hash"] == r1["hash"], loss_diff=loss_diff(r, r1))
+            rep["det"][label(v, cache)] = r if failed(r) else dict(identical=r["hash"] == r1["hash"], loss_diff=loss_diff(r, r1))
+            save()
     # fast path: the real kernels, fast_steps steps; the pinned code three times is the control
-    fast = lambda v, cache, lab: run_worker("train_hash", config(v, depth=depth, cache=cache), args.out_dir,
-                                            steps=fast_steps, label=f"{lab}_d{depth}")
-    refs = [fast("reference", "off", f"reference_{i}") for i in range(3)]
-    pairs = [divergence(refs[i], refs[j]) for i, j in ((1, 0), (2, 0), (2, 1))]
-    ctrl = {k: max(pp[k] for pp in pairs) for k in ("weights", "loss")}
-    rep["fast_steps"], rep["fast_control"], rep["fast"] = fast_steps, dict(pairs=pairs, max=ctrl), {}
-    for v, cache in DETERMINISM_CANDIDATES:
-        d = divergence(fast(v, cache, label(v, cache)), refs[0])
-        d["passed"] = d["weights"] <= DIVERGENCE_FACTOR * ctrl["weights"] and d["loss"] <= DIVERGENCE_FACTOR * ctrl["loss"]
-        rep["fast"][label(v, cache)] = d
-    with open(os.path.join(args.out_dir, f"report_determinism_d{depth}.json"), "w") as f:
-        json.dump(rep, f, indent=2)
+    fast = lambda v, cache, lab: attempt(lambda: run_worker("train_hash", config(v, depth=depth, cache=cache), args.out_dir,
+                                                            steps=fast_steps, label=f"{lab}_d{depth}"))
+    refs = [r for r in (fast("reference", "off", f"reference_{i}") for i in range(3)) if not failed(r)]
+    if len(refs) < 2:
+        rep["fast_control"] = {"failed": f"only {len(refs)} of 3 control runs finished"}
+    else:
+        pairs = [divergence(refs[i], refs[j]) for i in range(len(refs)) for j in range(i)]
+        ctrl = {k: max(pp[k] for pp in pairs) for k in ("weights", "loss")}
+        rep["fast_control"] = dict(pairs=pairs, max=ctrl)
+        save()
+        for v, cache in DETERMINISM_CANDIDATES:
+            r = fast(v, cache, label(v, cache))
+            if not failed(r):
+                r = divergence(r, refs[0])
+                r["passed"] = r["weights"] <= DIVERGENCE_FACTOR * ctrl["weights"] and r["loss"] <= DIVERGENCE_FACTOR * ctrl["loss"]
+            rep["fast"][label(v, cache)] = r
+            save()
+    save()
 
-    sv = rep["survey"]
     print(f"\nDeterminism (plan A6), depth {depth}. A measuring tool: training never uses these settings.")
-    print(f"  FA3 loaded: {sv['fa3']}; FA3 deterministic backward available: {sv['fa3_deterministic']}")
-    print(f"  Ops without a deterministic version ({len(sv['warnings'])}):" + "".join(f"\n    {w}" for w in sv["warnings"]))
-    normal, detms = rep["cost_ms"][f"reference{'' if depth == 16 else f'_d{depth}'}"], rep["cost_ms"][f"reference{'' if depth == 16 else f'_d{depth}'}_det"]
-    print(f"  Cost: pinned step {normal:.1f} ms normal, {detms:.1f} ms deterministic ({(detms / normal - 1):+.1%})")
-    print(f"  Deterministic training, 3 steps: pinned code repeatable: {rep['det_repeatable']} (loss diff {rep['det_control_loss_diff']:.1e})")
+    sv = rep["survey"]
+    if failed(sv):
+        print(f"  Survey failed: {sv['failed']}")
+    else:
+        print(f"  FA3 loaded: {sv['fa3']}; FA3 deterministic backward available: {sv['fa3_deterministic']}")
+        print(f"  Ops without a deterministic version ({len(sv['warnings'])}):" + "".join(f"\n    {w}" for w in sv["warnings"]))
+    suffix = "" if depth == 16 else f"_d{depth}"
+    normal, detms = rep["cost_ms"][f"reference{suffix}"], rep["cost_ms"][f"reference{suffix}_det"]
+    if failed(normal) or failed(detms):
+        print("  Cost: failed: " + "; ".join(x["failed"] for x in (normal, detms) if failed(x)))
+    else:
+        print(f"  Cost: pinned step {normal:.1f} ms normal, {detms:.1f} ms deterministic ({(detms / normal - 1):+.1%})")
+    if rep["det_repeatable"] is None:
+        print(f"  Deterministic training, 3 steps: control failed: {rep['det_control_failed']}")
+    else:
+        print(f"  Deterministic training, 3 steps: pinned code repeatable: {rep['det_repeatable']} (loss diff {rep['det_control_loss_diff']:.1e})")
     for n, r in rep["det"].items():
-        print(f"    {n:<22} bit-identical to the pinned code: {r['identical']} (loss diff {r['loss_diff']:.1e})")
-    c = rep["fast_control"]["max"]
-    print(f"  Fast path, {fast_steps} steps, normal kernels. Pinned code vs itself (largest of 3 pairs): weights {c['weights']:.2e}, "
-          f"loss {c['loss']:.2e}. PASS = at most {DIVERGENCE_FACTOR}x both:")
-    for n, d in rep["fast"].items():
-        print(f"    {n:<22} {'PASS' if d['passed'] else 'FAIL'}  weights {d['weights']:.2e} ({d['weights'] / max(c['weights'], 1e-30):.2f}x),"
-              f" loss {d['loss']:.2e} ({d['loss'] / max(c['loss'], 1e-30):.2f}x)")
+        print(f"    {n:<22} " + (f"failed: {r['failed']}" if failed(r) else
+                                  f"bit-identical to the pinned code: {r['identical']} (loss diff {r['loss_diff']:.1e})"))
+    if failed(rep["fast_control"]):
+        print(f"  Fast path, {fast_steps} steps: control failed: {rep['fast_control']['failed']}")
+    else:
+        c = rep["fast_control"]["max"]
+        print(f"  Fast path, {fast_steps} steps, normal kernels. Pinned code vs itself (largest of {len(rep['fast_control']['pairs'])} pairs): "
+              f"weights {c['weights']:.2e}, loss {c['loss']:.2e}. PASS = at most {DIVERGENCE_FACTOR}x both:")
+        for n, d in rep["fast"].items():
+            if failed(d):
+                print(f"    {n:<22} failed: {d['failed']}")
+                continue
+            print(f"    {n:<22} {'PASS' if d['passed'] else 'FAIL'}  weights {d['weights']:.2e} ({d['weights'] / max(c['weights'], 1e-30):.2f}x),"
+                  f" loss {d['loss']:.2e} ({d['loss'] / max(c['loss'], 1e-30):.2f}x)")
     print("  Rule C2: a change qualifies if bit-identical under deterministic training, or if it passes the fast path.")
     for v, cache in DETERMINISM_CANDIDATES:
         n = label(v, cache)
-        ok = rep["det"].get(n, {}).get("identical") or rep["fast"][n]["passed"]
-        print(f"    {n:<22} {'qualifies' if ok else 'does not qualify'}")
+        dr, fr = rep["det"].get(n, {}), rep["fast"].get(n, {})
+        if dr.get("identical") or fr.get("passed"):
+            verdict = "qualifies"
+        elif (not dr or failed(dr)) and (not fr or failed(fr)):
+            verdict = "not tested (failed or skipped)"
+        else:
+            verdict = "does not qualify"
+        print(f"    {n:<22} {verdict}")
 
 
 # -----------------------------------------------------------------------------
@@ -1245,6 +1368,8 @@ def main():
     p.add_argument("--steps", type=int, default=3, help="internal")
     p.add_argument("--label", type=str, help="internal")
     args = p.parse_args()
+    if args.worker and os.environ.get(FAIL_TAG_ENV) and os.environ[FAIL_TAG_ENV] == config_tag(json.loads(args.config)):
+        raise RuntimeError(f"forced failure for {os.environ[FAIL_TAG_ENV]} (test hook {FAIL_TAG_ENV})")
     if args.worker == "train_hash":
         return worker_train_hash(json.loads(args.config), args.steps, args.out_dir, args.label)
     if args.worker == "survey":
