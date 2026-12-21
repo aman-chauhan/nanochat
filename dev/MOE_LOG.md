@@ -8,7 +8,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | Step 3 approved (2026-12-21). Next: a 100-step check of the middle-8 command, then MID8 and LAST8, each followed by the expert check |
+| Current step | MID8 (MoE in layers 4-11) running since 04:23 UTC, 2026-12-21. Queued: its expert check, then LAST8 and its expert check, each only if the previous run exited 0 |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 |
 | GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 3.53 ($15.50). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76) |
@@ -634,6 +634,16 @@ Recorded before any Step 3 run.
 - **Expert checks.** After each run, on its final checkpoint. A FAIL is logged, the run's checkpoints are kept, and the queue continues. Otherwise only final checkpoints are kept.
 - **Order.** A 100-step check of the MID8 command (Step 0's partial-check settings: no evaluation, checkpoint deleted after the expert-check label test), then MID8, its expert check, LAST8, its expert check. One GPU job at a time, pin check against `997dc75` clean before each.
 - **Step-0 match.** Step 0's last-8 check ran without evaluation, so it has no step-0 `val_bpb`. It logged the step-0 training loss, 10.397326 (seed 42, same batch); LAST8's step-0 loss is compared with it.
+
+### 2026-12-21 04:26: Middle-8 check done, MID8 started
+
+**100-step check of the MID8 command**, 04:19 to 04:22 UTC, with Step 0's partial-check settings (no evaluation). Exit 0, FA3 on.
+
+- The logged config has `moe_layers` "4:12" and `moe_last_n` -1. The expert check on its checkpoint found 8 routers, labelled layers 4-11: the script labels layers by their index in the model, so no fix was needed. Its FAIL and WARN flags after 100 steps are not meaningful. Checkpoint deleted afterwards.
+- Median 1,955.8 ms per step after step 10: 4.4% under M4's training median (2,046 ms), not the expected 7%. It matches Step 0's last-8 check (1,950 ms), and the expected 7% came from Step 0's full-MoE time (2,080 ms), which ran slower than M4 did in training. Against that 2,080 ms it is 6.0% under.
+- Peak memory 52.3 GiB. Step-0 training loss 10.397326, the same as Step 0's last-8 check.
+
+**MID8 started** 04:23 UTC, 14,336 steps, from the queue: previous step exited 0, pin check against `997dc75` clean, FA3 loads, GPU idle. The command is M4's plus `--moe-layers=4:12` (confirmed in the process list). Step-0 `val_bpb` 3.171123, the same as every depth-16 run with seed 42. Expected about 7.9 h. LAST8 follows automatically, after MID8's expert check, if MID8 exits 0.
 
 ## Speed study
 
