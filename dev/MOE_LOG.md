@@ -714,7 +714,7 @@ Against M4 at the same step, LAST8 was behind by 0.0029 at 1k, 0.0043-0.0050 fro
 
 **Cost.** Middle-8 check 0.08 and its expert check 0.01; MID8 8.01 and its expert check 0.01; LAST8 7.98 and its expert check 0.01. Step 3: 16.10 GPU-hours, $70.68 of about $71.
 
-**GPU idle** from 20:24 UTC, nothing queued. Disk: /workspace 41% used.
+**GPU idle** from 20:24 UTC, nothing queued. Disk: /workspace 44% used.
 
 ## Speed study
 
