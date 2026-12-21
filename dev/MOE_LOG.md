@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | Step 3 closed ($70.68). Speed session C done (23:37 UTC, 2026-12-21). Next: the LAST8 layer-15 token check (approved, about $0.50), then nothing queued |
+| Current step | Step 3 closed ($70.68). Speed session C done (23:37 UTC, 2026-12-21). LAST8 layer-15 token check done (23:40). **GPU idle, nothing queued** |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268` |
-| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.19 ($22.79; session C 1.66, $7.29). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50) |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.19 ($22.79; session C 1.66, $7.29). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -165,7 +165,7 @@ Limits of the gate result:
 - **BF16 only.** All learning results are BF16. With `--fp8` the slowdown rises from 1.16x to 1.24x, and no FP8 model was trained to length.
 - **Host changes.** Run lengths for DT and LT depend on step time. If the pod moves to another machine, re-measure dense and MoE step times first.
 - **Upstream figures** (1.1x compute efficiency, 1.3-1.6x slowdown) come only from the `moe3` commit message.
-- Aux-loss-free balancing hides dead experts: load stays normal while the gate goes to zero. M4b lost layer 1's expert 1 at 4x with no visible cost to val_bpb. **2 of 4 MoE runs at 4x lost experts, both in an edge layer:** M4b layer 1 (expert 1, died between steps 4,000 and 6,000) and LAST8 layer 15 (experts 1 and 6, both already dead at step 2,000, the first kept checkpoint). M4 and MID8 lost none. In both runs the dead experts keep a normal share of tokens and give them no routed output. A fix (for example router weight decay) would need a new pin, so it's out of scope for this study.
+- Aux-loss-free balancing hides dead experts: load stays normal while the gate goes to zero. M4b lost layer 1's expert 1 at 4x with no visible cost to val_bpb. **2 of 4 MoE runs at 4x lost experts, both in an edge layer:** M4b layer 1 (expert 1, died between steps 4,000 and 6,000) and LAST8 layer 15 (experts 1 and 6, both already dead at step 2,000, the first kept checkpoint). M4 and MID8 lost none. In both runs the dead experts keep a normal share of tokens and give them no routed output. In LAST8 the block (26% of tokens in 32 validation sequences) is mostly function words and commas, splits most of them about evenly with the live experts, never takes `.` or newlines, sits at the same positions as the rest, and has a higher loss on the final output (2.705 against 2.479 nats; not separated from the token mix). See entry "Which tokens LAST8's dead experts get". A fix (for example router weight decay) would need a new pin, so it's out of scope for this study.
 
 ## History
 
@@ -746,6 +746,50 @@ Contribution is 0.00x (under 1e-14) for both experts at every checkpoint. The ot
 - Measured at the checkpoints only; what happens between them is not known.
 
 Added to the dead-expert note in Known limits. LAST8's intermediate checkpoints 002000-014000 deleted (21 files); 014336 kept. Tables in run_records/expert_check/trajectory_LAST8.md, reports in run_records/expert_check/LAST8_steps.
+
+### 2026-12-21 23:40: Which tokens LAST8's dead experts get (layer 15)
+
+Approved by the user (budget $0.50). LAST8's final checkpoint (step 14,336) in eval mode, over 32 validation sequences of 2,048 tokens (65,536 tokens: the first batch of the expert check's validation loader). A hook on layer 15's router records each token's expert. Loss at a position is the final output's cross-entropy for the next token, so it belongs to the output computed at that token. On `small-scale-moe`, pin check against `997dc75` clean, GPU idle before. 23:39:55 to 23:40:16 UTC, exit 0, about $0.03. Script `run_records/expert_check/routing_tokens_LAST8.py`, output `run_records/expert_check/LAST8_tokens/routing_tokens.json`, log `run_records/logs/routing_tokens_LAST8.log`.
+
+- **Share of the block (experts 1 and 6):** 26.2% (12.7% + 13.5%). The expert check's 4.2M tokens gave 24.8%.
+- **Mean position in the 2,048-token row:** block 1,017, live experts 1,026. Since the last document start: block 757, live 737. Position does not separate them.
+- **Mean loss on the final output:** block 2.7052 nats, live experts 2.4793, all tokens 2.5384. The block is 0.226 nats higher. The token mix differs (the block is mostly words before a content word), so this does not say the dead experts cause the gap.
+- **What the block is:** function words, articles and commas. 3,649 distinct token ids (live: 8,548); the top 30 cover 39.0% of the block (live: 30.0%). Most of these tokens split about evenly between the block and the live experts: ` the` 48% in the block, `,` 47%, ` to` 53%, ` a` 48%. A few lean to the block: ` This` 80%, ` The` 71%, ` if` 67%, ` about`, ` when`, ` these` 62%. Some never or almost never go there: `.`, `\n\n`, `.\n\n`, `\n`, ` have`, ` they`, ` (`, `/` 100% live; ` it` 99%, ` you` and ` in` 96%, ` is` 94%.
+
+Top 30 tokens per group (share of group / share of all tokens / share of that token's occurrences in the group):
+
+| # | Block (experts 1, 6) | | Live experts | |
+|---|---|---|---|---|
+| 1 | ` the` | 6.85% / 1.79% / 48% | `.` | 3.65% / 2.69% / 100% |
+| 2 | `,` | 6.35% / 1.66% / 47% | ` the` | 2.61% / 1.93% / 52% |
+| 3 | ` to` | 4.17% / 1.09% / 53% | `,` | 2.59% / 1.91% / 53% |
+| 4 | ` a` | 3.08% / 0.81% / 48% | ` of` | 2.12% / 1.57% / 69% |
+| 5 | ` of` | 2.63% / 0.69% / 31% | ` and` | 1.82% / 1.35% / 66% |
+| 6 | ` and` | 2.61% / 0.68% / 34% | ` in` | 1.51% / 1.12% / 96% |
+| 7 | ` that` | 1.59% / 0.42% / 50% | ` is` | 1.48% / 1.09% / 94% |
+| 8 | ` can` | 0.98% / 0.26% / 59% | ` to` | 1.34% / 0.99% / 47% |
+| 9 | ` for` | 0.82% / 0.22% / 33% | ` a` | 1.17% / 0.86% / 52% |
+| 10 | ` on` | 0.80% / 0.21% / 53% | `\n\n` | 1.04% / 0.77% / 100% |
+| 11 | ` The` | 0.75% / 0.20% / 71% | `.\n\n` | 0.94% / 0.69% / 100% |
+| 12 | ` with` | 0.72% / 0.19% / 35% | ` ` | 0.82% / 0.60% / 92% |
+| 13 | ` are` | 0.70% / 0.18% / 27% | ` you` | 0.80% / 0.59% / 96% |
+| 14 | ` as` | 0.64% / 0.17% / 38% | ` it` | 0.68% / 0.50% / 99% |
+| 15 | ` your` | 0.59% / 0.15% / 53% | ` are` | 0.67% / 0.50% / 73% |
+| 16 | ` an` | 0.47% / 0.12% / 55% | ` for` | 0.60% / 0.44% / 67% |
+| 17 | ` if` | 0.47% / 0.12% / 67% | ` that` | 0.57% / 0.42% / 50% |
+| 18 | ` but` | 0.44% / 0.11% / 61% | `\n` | 0.53% / 0.39% / 100% |
+| 19 | ` or` | 0.42% / 0.11% / 24% | ` with` | 0.48% / 0.35% / 65% |
+| 20 | ` this` | 0.41% / 0.11% / 44% | ` be` | 0.48% / 0.35% / 79% |
+| 21 | `'s` | 0.39% / 0.10% / 24% | ` or` | 0.47% / 0.35% / 76% |
+| 22 | ` more` | 0.38% / 0.10% / 46% | ` have` | 0.46% / 0.34% / 100% |
+| 23 | ` This` | 0.38% / 0.10% / 80% | `:` | 0.46% / 0.34% / 99% |
+| 24 | ` about` | 0.37% / 0.10% / 62% | ` (` | 0.46% / 0.34% / 100% |
+| 25 | ` when` | 0.35% / 0.09% / 62% | `'s` | 0.44% / 0.33% / 76% |
+| 26 | ` be` | 0.35% / 0.09% / 21% | ` they` | 0.40% / 0.30% / 100% |
+| 27 | ` these` | 0.34% / 0.09% / 62% | ` as` | 0.37% / 0.27% / 62% |
+| 28 | ` their` | 0.33% / 0.09% / 44% | `/` | 0.36% / 0.26% / 100% |
+| 29 | ` by` | 0.33% / 0.09% / 31% | `20` | 0.33% / 0.24% / 99% |
+| 30 | ` from` | 0.32% / 0.08% / 26% | ` from` | 0.32% / 0.23% / 74% |
 
 ## Speed study
 
