@@ -136,6 +136,7 @@ Limits of the gate result:
 - [x] When M4b's layer 1 expert 1 died: between steps 4,000 and 6,000 (checkpoints 4,000, 6,000 and 14,336 kept)
 - [x] User's decision after M4b's expert check FAIL: keep M4b as it is and run LTb
 - [x] User's decision on Step 3: middle 8 and last 8 (2026-12-21)
+- [ ] Possible third Step 3 run, not approved: the user decides after MID8's result. Candidate fixed in advance (entry "Possible third Step 3 run")
 - [ ] Step 3: MID8 and LAST8, their expert checks, then the rules (entry "Step 3 approved, rules")
 - [ ] Speed session C (moe-speed): stacked speed changes at depth 16, the FP8 shared-expert-only scope repeated, and depth 24 at the training batch of 524,288 tokens per step with peak memory recorded. About 2 h, about $8, cap $12. Runs after Step 3, once the bench commit and the user's go arrive.
 - [ ] User's decision on adopting the dispatch rewrite or the weight cache (a new pin would be needed)
@@ -644,6 +645,21 @@ Recorded before any Step 3 run.
 - Peak memory 52.3 GiB. Step-0 training loss 10.397326, the same as Step 0's last-8 check.
 
 **MID8 started** 04:23 UTC, 14,336 steps, from the queue: previous step exited 0, pin check against `997dc75` clean, FA3 loads, GPU idle. The command is M4's plus `--moe-layers=4:12` (confirmed in the process list). Step-0 `val_bpb` 3.171123, the same as every depth-16 run with seed 42. Expected about 7.9 h. LAST8 follows automatically, after MID8's expert check, if MID8 exits 0.
+
+### 2026-12-21 06:56: Possible third Step 3 run, rule fixed before MID8 finishes
+
+The user may add a third Step 3 run and will decide after MID8's result. It is **not approved**. It would bring Step 3 to about $107, above the proposal's range. The rule for which layers it would use is fixed now, while MID8 is at step ~3,600 and LAST8 has not started:
+
+- MID8 ties or beats M4 at equal tokens, or beats LAST8 by at least 0.002 once LAST8 is in: the candidate is **last 12** (`--moe-last-n=12`).
+- MID8 and LAST8 tie, and both lose to M4 by more than 0.002: the candidate is **last 4** (`--moe-last-n=4`).
+
+Same rules as MID8 and LAST8: M4's exact command plus that one flag, single seed, compared with M4 at equal tokens and with dense(T) at equal time ("promising only"), threshold 0.002, a tie counts as "does not beat", expert check afterwards.
+
+Command if approved: `python -m scripts.base_train $D16 $MOE --num-iterations=14336 --moe-last-n=12 --run=LAST12 --model-tag=LAST12` (or `--moe-last-n=4 --run=LAST4 --model-tag=LAST4`).
+
+Not covered by the rule: MID8 loses to M4 by more than 0.002 while LAST8 beats MID8 by 0.002 or more. In that case no candidate is named, and it goes to the user.
+
+LAST8 still follows MID8 as approved. Nothing else starts.
 
 ## Speed study
 
