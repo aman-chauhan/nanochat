@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | "M4 beats LT" stands (average margin 0.0064 over two seeds). Speed bench session B stopped in part 1: the `expert_loop` candidate runs out of memory. Waiting for the user. The GPU has been idle since 00:09 UTC, 2026-12-21. Step 3 waits for the user's go |
+| Current step | "M4 beats LT" stands (average margin 0.0064 over two seeds). Speed bench session B done (attempt 2, 03:13 UTC, 2026-12-21). The GPU has been idle since 03:13 UTC. Waiting for the user: Step 3 design and the new pin |
 | Code commit | `e451268`, frozen since D1 started |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 1.28 ($5.63). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 3.53 ($15.50). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -613,7 +613,7 @@ Under the rule (stop only on a FAIL), LTb was not started. All of M4b's checkpoi
 
 ## Speed study
 
-Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 1.28 h, $5.63.
+Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 3.53 h, $15.50.
 
 **Rule.** Reject any change that alters model outputs beyond normal rounding (Section 9). Bit-identity is sufficient but not required. Any change to code that dense also runs applies to dense too, and needs a new pin before Step 3.
 
@@ -695,6 +695,24 @@ Branch `moe-speed` at `77bf759`, plan `dev/MOE_SPEED_PLAN.md` (B1-B6), approved 
   - The `exact`, `fused`, `exact` with compiled cache, `top1max` and `router_shared` deterministic runs completed; their results were not saved.
 - Likely cause, not confirmed: `expert_loop` replaces the grouped kernel with a per-expert loop that reads token counts on the host. The CPU tests could not exercise this on a GPU, since on the CPU the pinned code already uses that loop. It may also fail in B3, which times the same variant.
 - **Cause found (2026-12-21, 00:08 to 00:09 UTC, 51 s, about $0.06),** approved by the user: the failing worker alone, same config, output kept (`run_records/logs/speed_B_expert_loop.log`). `torch.OutOfMemoryError` in the first backward pass: it tried to allocate 8.00 GiB with 73.26 GiB of 79.18 GiB in use. Depth 16, device batch 32, deterministic settings on. Not tested: whether it also runs out of memory without the deterministic settings (B3's case).
+
+### Session B attempt 2 (2026-12-21, 00:58 to 03:13)
+
+Branch `moe-speed` at `31cd6d6` (the user's fix: `expert_loop` dropped; a failed worker is logged and recorded, and the part goes on). Local branch pointed at `origin/moe-speed` as before. The same six commands, approved by the user. All six exited 0, with no failed item, and the depth-24 baselines did not run out of memory, so no rerun at batch 4. 2.25 h, $9.87; with attempt 1, $11.15 of the $18 cap. Afterwards back on `small-scale-moe`, pin check clean. Logs: `run_records/logs/speed_B2.log`, `speed_B2_breakdown.log`; outputs in `run_records/moe_speed`.
+
+| Part | Headline |
+|---|---|
+| B1 determinism | With deterministic settings the pinned code repeats bit for bit over 3 steps, at +22.9% step time (FA3 has a deterministic backward; only `histc` has no deterministic version). No candidate is bit-identical to it, though all match its losses exactly over 3 steps. All five pass the 50-step fast path, at 0.57-0.84x the pinned code's own divergence. All qualify under rule C2 |
+| B2 rounding | Every candidate and both cache refreshes pass the rounding check and the fp32 accuracy check (worst 1.039x the pinned code's error, the router gradient). `router_shared`'s input gradient exceeds the envelope (3.4e-03 against 7.8e-04) and passes on the relative floor (3.9e-03). `top1max` and `router_shared` route every token as the pinned code does |
+| B3 step times, depth 16 | MoE / dense: pinned 1.171x, exact 1.140x, fused 1.133x, top1max 1.133x, router_shared 1.130x, exact + compiled cache 1.126x. Savings against the pinned step: 55-80 ms. All pass rule C1's timing test. Each candidate was timed on top of exact, alone, not combined |
+| B4 FP8 by layer, depth 16 | FP8 everywhere saves 7.6% for dense but 0.7% for MoE, so the slowdown rises from 1.139x to 1.224x. In MoE, FP8 on the shared expert saves 48 ms, and on `lm_head` it costs 36 ms (dense: saves 11 ms) |
+| B5 FP8 by layer, depth 24 | 131,072 tokens per step. BF16 slowdown 1.304x, FP8 1.410x. FP8 everywhere saves 11.9% for dense and 4.7% for MoE |
+| B6 FP8 routed experts | The FP8 expert block is slower than BF16 at both depths (depth 16: 3.66 against 3.52 ms; depth 24: 3.08 against 2.55 ms), with accuracy inside the Float8Linear bar. Predicted cost: +1.1% (depth 16) and +6.9% (depth 24) of the MoE FP8 step. Rule C3 is not met: a negative result |
+
+**Trace breakdown** (`dev/moe_trace_breakdown.py`, kernel time per step, idle gaps between phases excluded):
+
+- Depth 16: dense 1,712.9 ms, pinned MoE 1,990.6, exact 1,951.5. Exact minus dense is +238.5 ms. The routed and shared expert matmuls (325.5 + 282.3) are 56 ms more than dense's MLP (551.7). Then RMSNorm with fused gathers +37, optimizer +37, dispatch and combine +29, router matmuls +22, top-k +19, idle inside phases +19, expert weight casts +18, expert gradient accumulation +15, sort and count +11. Against the pinned code, exact removes about 30 ms of eager backward kernels and 9 ms of dispatch.
+- Depth 24: dense 1,285.4 ms, exact 1,677.4, so +392.0 ms. **The optimizer step is the largest single extra cost, +151 ms** (217.6 against 66.6): the MoE's extra parameters, over few tokens per step. Then expert matmuls +58 beyond dense's MLP, expert weight casts +58, expert gradient accumulation +50, pure dtype casts +26, idle inside phases +25.
 
 ## Corrections
 
