@@ -133,6 +133,7 @@ Limits of the gate result:
 - [x] When M4b's layer 1 expert 1 died: between steps 4,000 and 6,000 (checkpoints 4,000, 6,000 and 14,336 kept)
 - [x] User's decision after M4b's expert check FAIL: keep M4b as it is and run LTb
 - [ ] User's decision on Step 3
+- [ ] Speed session C (moe-speed): stacked speed changes at depth 16, the FP8 shared-expert-only scope repeated, and depth 24 at the training batch of 524,288 tokens per step with peak memory recorded. About 2 h, about $8, cap $12. Runs after Step 3, once the bench commit and the user's go arrive.
 - [ ] User's decision on adopting the dispatch rewrite or the weight cache (a new pin would be needed)
 - [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin)
 - [ ] Exact resume: save the packing buffer in checkpoints (after the study)
