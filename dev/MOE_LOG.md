@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | Step 3 closed ($70.68). Speed session C and the GQA probe for Step 4 done (00:56 UTC, 2026-12-22). **GPU idle, nothing queued** |
-| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268` |
-| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03) |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03) |
+| Current step | Step 4a (MoE tuning) set up in `/workspace/nanochat-tune` (`moe-tune`), run by a second Claude Code session; this session supervises and runs nothing on the GPU until it ends (03:10 UTC, 2026-12-22). Step 3 closed ($70.68) |
+| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c` (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner); 4b and 4c not yet priced |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: not started |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -145,6 +145,10 @@ Limits of the gate result:
 - [x] LAST8 checkpoint probe: experts 1 and 6 of layer 15 were both dead by step 2,000; the two trade one block of about a quarter of the tokens. Intermediate checkpoints deleted
 - [x] Step 3: MID8 and LAST8, their expert checks, then the rules: both lose to M4, tie with each other (entry "Step 3 done, rules applied")
 - [x] Speed session C (moe-speed, `bba54e2`): done 2026-12-21, $7.29. The stack qualifies (C1, C2); FP8 scope shared-only at depth 16, everywhere at depth 24; depth 24 at the training batch 1.164x (stack, BF16)
+- [ ] Step 4a: MoE tuning in `/workspace/nanochat-tune`, run by a second session (entry "Step 4 approved; Step 4a set up")
+- [ ] Step 4b: 8-GPU setup check
+- [ ] Step 4c: the BF16 equal-time pair at speedrun length on 8 H100s
+- [ ] `tests/test_moe_tune.py`: the golden checksums were recorded on another machine; the 3 golden tests fail on the pod although the code matches the pin here
 - [ ] User's decision on adopting the stack (fused + top1max + router_shared + compiled weight cache), or any of its parts (a new pin would be needed)
 - [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin). On `997dc75` it has 4 cases, all failing on the pod for the same reason; all 22 tests in `tests/test_step0.py` pass with the GPU hidden and setuptools added for the run
 - [ ] Exact resume: save the packing buffer in checkpoints (after the study)
@@ -790,6 +794,19 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 | 28 | ` their` | 0.33% / 0.09% / 44% | `/` | 0.36% / 0.26% / 100% |
 | 29 | ` by` | 0.33% / 0.09% / 31% | `20` | 0.33% / 0.24% / 99% |
 | 30 | ` from` | 0.32% / 0.08% / 26% | ` from` | 0.32% / 0.23% / 74% |
+
+### 2026-12-22 03:10: Step 4 approved; Step 4a set up
+
+- **Step 4, approved by the user on 2026-12-21:** a BF16 equal-time pair at speedrun length (ratio 8, the record's own `base_train` command minus `--fp8`) on 8 H100s, dense vs MoE, with full CORE every 1,000-2,000 steps, so time to GPT-2's CORE (0.256525) is reported alongside equal-time val_bpb. Parts: 4a MoE tuning, 4b 8-GPU setup check, 4c the pair.
+- **Step 4a** is Section 9's learning job, changed with the user's approval: only MoE-only settings are tuned and dense gets no trials. Dense's settings were tuned upstream (two autoresearch rounds), and these settings have no dense counterpart. Staged search at depth 12 (half-length screen, full-length promotion), then confirmation at depth 16 against M1 (0.784864). About $150, stop at $170 (enforced by the runner). Protocol: `dev/autoresearch/program.md` on `moe-tune`.
+- **Code:** `origin/moe-tune` at `8fd932c` (parent `a07cb1d`). Against `997dc75`, its Python changes touch only `nanochat/gpt.py`, `nanochat/moe.py`, `nanochat/moe_diag.py`, `scripts/base_train.py`, `scripts/moe_trial.py` and `tests/test_moe_tune.py`. `tests/test_step0.py` is unchanged. The other files are `.gitignore` (adds `run_records/` and `.claude/`) and `dev/autoresearch/` (`program.md`, `knobs.json` = `{}`, `claude_settings.json`).
+- **`tests/test_moe_tune.py` on the pod** (pytest, and setuptools where stated, added for the run only with `uv run --with`):
+  - as given: 10 passed, 4 skipped (CPU `torch.compile` needs setuptools).
+  - with setuptools: 10 passed, 4 failed. With the GPU visible, CPU runs pick Flash Attention 3, which has no CPU kernel (the same cause as `test_every_parameter_trains`).
+  - with setuptools and the GPU hidden: 11 passed, 3 failed. The failures are the three golden tests (dense, MoE, diagnostics). Losses and biases match exactly; only the parameter checksum differs (dense 37.265526 against the recorded 37.222575; MoE 11.229557 against 11.228675). The pinned code `997dc75` gives the same checksums on this pod as `moe-tune` (37.265526037302294 and 11.22955650822064). So the recorded values depend on the machine, and the defaults reproduce the pin here.
+- **Worktree:** `/workspace/nanochat-tune` on a local `moe-tune` branch that tracks origin. The agent's permissions are copied to `.claude/settings.local.json` (ignored). This checkout stays on `small-scale-moe` and pin `997dc75`.
+- **Roles:** a second Claude Code session runs Step 4a in the worktree. This session supervises and runs nothing on the GPU until Step 4a ends. Every 3 hours it reads the runner's report and stage notes, checks disk use and pod time, and adds a short entry here.
+- **At set-up:** GPU idle (0 MiB); `/workspace` at 126 of 373 GB (34%). The pod has been running since 2026-12-17 23:51.
 
 ## Speed study
 
