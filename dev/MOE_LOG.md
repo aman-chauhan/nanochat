@@ -897,6 +897,14 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Disk:** 126 of 373 GB (34%). Watcher running. `moe-tune` not pushed: HEAD is a trial commit; origin stays at `50815e2`.
 - **Drafted for the user, not approved:** limit Stage 2 to 20 trials and raise Stage 2c to 30, with the same $230 stop. Widen 2c to the MoE layer's activation, normalization and weight init (two `gpt.py` hooks, MoE layers only), add a 1% parameter/FLOPs guardrail, and let the agent read arxiv papers. If approved, it switches in after Stage 1 (`run_records/step4a_rebalance_draft.md`).
 
+### 2026-12-22 10:12: Step 4a, paper reading during Stage 1
+
+- **The user allowed paper reading during Stage 1 only.** The tuning agent may use the `read-arxiv-paper` skill while trials run, to gather ideas for MoE-layer code changes. No code or knob change follows from a paper in Stage 1.
+- **What changed:** the agent's `.claude/settings.local.json` (not tracked by git) at 10:11. Added allows: the skill, WebFetch on arxiv.org, `mkdir`/`curl -sL -o`/`tar -xzf`/`find` limited to `~/.cache/nanochat/knowledge/`, and reading there. Removed: the `curl` deny. Web search stays at its default (not listed). Backup: `run_records/tune_settings.local.json.bak`.
+- **The agent was told by tmux message and confirmed.** Summaries go to `run_records/tune/papers/`, not the skill's `./knowledge/`, because an untracked file in the worktree would fail the code gate.
+- **The agent will pause after Stage 1** (`STAGE_1.md` written) and wait for this session before Stage 2, for a possible `program.md` update. The pause isn't a stop.
+- **The Stage 2/2c draft is still not approved.** Changes since check 3: 2c raised to at most 40 trials (worst case about $222 of $230); expert width fixed; weight-free activations and norms with fixed hyperparameters only; the paper-reading allows to be removed at the switch.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.51 h, $24.20.
