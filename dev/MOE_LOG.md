@@ -11,7 +11,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 | Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`); stop $250 in `3796182` (tag `step4a-2c-base4`; the agent moves to it after Stage 1 and the reruns) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running, pausing after Stage 1's 42nd trial for the stack checks and 12 reruns; stop raised to $250; runner's spend $78.28 after 45 trials, Stage 1 at 38 of 42 (21:37) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: paused 22:49 after Stage 1 (42 of 42), runner's spend $84.83 after 49 trials; stop raised to $250; 12 reruns after the speed checks. Speed session D (Step 4 stack checks): running since 22:50 |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -1067,6 +1067,22 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - `expert_wd_mult` 0.0: +0.001981, hurts, at 1148.4 ms. It ran with no CPU load from this session.
 - **Next:** 3 trials after this one, so the pause should start about 22:45.
 - **Branch not pushed:** `moe-tune` was not pushed, because HEAD is the transient trial commit `b2b4764`.
+
+### 2026-12-22 22:50: Step 4a paused after Stage 1; speed session D started
+
+- **Agent paused:** `PAUSED.md` at 22:49. All 42 Stage 1 trials are done, with $84.83 spent; no trial is running and git is clean at `50815e2`.
+- **Last Stage 1 trials** (raw delta):
+
+  | Trial | Delta | Verdict |
+  |---|---|---|
+  | `expert_wd_mult` 0.5 | +0.000672 | hurts |
+  | `expert_wd_mult` 2.0 | +0.000012 | neutral |
+  | `expert_momentum_scale` 0.5 | +0.002550 | hurts |
+  | `expert_momentum_scale` 2.0 | +0.002311 | hurts |
+
+  None of them overlapped this session's CPU work.
+- **Speed session D:** `run_speed_D.sh` started at 22:50 in tmux `speedD`, on `step4-partb` `b276ff5`. The rounding check (determinism part: stack, port, port-exact) runs first.
+- **CPU tests alongside it:** the `step4-partb` test suite and base4's `test_moe_tune.py` run during the rounding check, with the GPU hidden. The timing parts wait for them to finish.
 
 ## Speed study
 
