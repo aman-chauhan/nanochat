@@ -1412,7 +1412,7 @@ def run_stack_steps_part(args, sh):
 DIVERGENCE_FACTOR = 2.0 # fast path: a change may diverge from the pinned code by at most 2x the pinned code's own divergence
 FAST_PATH_STEPS = 50
 DETERMINISM_CANDIDATES = [("exact", "off"), ("fused", "off"), ("exact", "compiled")] + [(v, "off") for v in CANDIDATES] \
-    + [("stack", "compiled")]
+    + [("stack", "compiled"), ("port", "compiled")] # port: the stack as ported into moe.py (--moe-fast)
 
 
 def candidate_label(v, cache):
