@@ -9,8 +9,8 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 | | |
 |---|---|
 | Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
-| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
-| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; 4b and 4c not yet priced |
+| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`; the agent moves to it after Stage 1) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only (2026-12-22, same $230 stop); 4b and 4c not yet priced |
 | GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $27.52 after 15 trials, Stage 1 at 8 of 42 (09:37) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
@@ -904,6 +904,26 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **The agent was told by tmux message and confirmed.** Summaries go to `run_records/tune/papers/`, not the skill's `./knowledge/`, because an untracked file in the worktree would fail the code gate.
 - **The agent will pause after Stage 1** (`STAGE_1.md` written) and wait for this session before Stage 2, for a possible `program.md` update. The pause isn't a stop.
 - **The Stage 2/2c draft is still not approved.** Changes since check 3: 2c raised to at most 40 trials (worst case about $222 of $230); expert width fixed; weight-free activations and norms with fixed hyperparameters only; the paper-reading allows to be removed at the switch.
+
+### 2026-12-22 10:30: Step 4a, Stage 2 and 2c changed (approved)
+
+- **The user approved, at the same $230 stop:**
+  - Stage 2 capped at 20 trials, enforced by the runner (was at most 35, not enforced).
+  - Stage 2c raised to at most 40 trials (was 12) and widened from the router, balancing and routed/shared combine to:
+    - the experts' and shared expert's activation (functions without weights only);
+    - normalization inside the MoE layer or in place of the RMSNorm in front of it (no learned weights);
+    - the MoE layer's weight initialization.
+  - Hyperparameters of these are variant arguments. Expert count, top-k and width stay fixed, and no parameters may be added; so gated activations (SwiGLU) are out, since at this width they add 26% to total parameters, 10% to active and about 22% to FLOPs per token.
+  - Kept variants stack. No review step: kept variants go on to Stages 3-4 without anyone's go-ahead, and the user decides on adoption after `FINAL.md`.
+- **Commit `c6f9d52` on `moe-tune-2c`, tag `step4a-2c-base2`, both pushed.** Built in a side worktree, since removed:
+  - `gpt.py`: two hooks that only MoE layers reach. `Block.forward` takes an MoE layer's input norm from `MoE.prenorm` (by default the same RMSNorm), and `init_weights` calls `MoE.init_variant` after the default init (a no-op by default). `ExpertGroup` and `SharedExpert` now hold the variant too.
+  - `moe_trial.py`: Stage 2 cap 20; Stage 2c cap 40; the approval check removed; code-gate base `step4a-2c-base2`; a new guardrail requiring total and active parameters and FLOPs per token within 1% of the baseline (parsed from the trial log).
+  - `program.md`: Stage 2 and 2c rewritten; the size limit added to the guardrails.
+  - `claude_settings.json`: the paper skill denied.
+  - Tests: 20 pass on CPU, golden values unchanged, with new tests for the Stage 2 cap, the size guardrail and the hooks (only the MoE layer changes).
+- **Worst case about $222 of $230;** if the runner reaches $230 first, the Stage 4 runner-up run is what gets cut. `FINAL.md` expected around 2026-12-24 08:00-10:30 UTC.
+- **The agent switches itself, without waiting.** It was told by tmux message and confirmed: after Stage 1's last trial and `STAGE_1.md`, `git reset --hard step4a-2c-base2` (a fast-forward from `50815e2`), re-read `program.md`, continue into Stage 2 with `c6f9d52` as reset base, and keep going without waiting for anyone. The pause asked for at 10:12 is cancelled.
+- **When `STAGE_1.md` appears,** this session copies the tracked settings into the agent's live `.claude/settings.local.json`, which removes the paper-reading allows and denies `curl` and the skill again.
 
 ## Speed study
 
