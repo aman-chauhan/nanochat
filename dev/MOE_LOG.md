@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | Step 4a (MoE tuning) set up in `/workspace/nanochat-tune` (`moe-tune`), run by a second Claude Code session; this session supervises and runs nothing on the GPU until it ends (03:01 UTC, 2026-12-22). Step 3 closed ($70.68) |
+| Current step | **Step 4a (MoE tuning) running** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c` (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner); 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: not started |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running (spend tracked by the runner) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -807,6 +807,11 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Worktree:** `/workspace/nanochat-tune` on a local `moe-tune` branch that tracks origin. The agent's permissions are copied to `.claude/settings.local.json` (ignored). This checkout stays on `small-scale-moe` and pin `997dc75`.
 - **Roles:** a second Claude Code session runs Step 4a in the worktree. This session supervises and runs nothing on the GPU until Step 4a ends. Every 3 hours it reads the runner's report and stage notes, checks disk use and pod time, and adds a short entry here.
 - **At set-up:** GPU idle (0 MiB); `/workspace` at 126 of 373 GB (34%). The pod has been running since 2026-12-17 23:51.
+
+### 2026-12-22 03:15: Step 4a started
+
+- At the user's request, this session started the tuning agent: tmux session `tune`, in `/workspace/nanochat-tune` with the study's venv active, as `claude --name step4a-tune --remote-control step4a-tune` with the prompt "You are the Step 4a tuning agent. Read dev/autoresearch/program.md and follow it exactly, starting with Setup. Work through the stages without pausing to ask." Permission mode: the default (auto), plus the worktree's allowlist. Two start-up dialogs (renderer, autocompact) were dismissed without changing settings.
+- Stage 0's first trial, `s0_moe_half_a` (depth 12, 840 steps), started at 03:12 on the GPU.
 
 ## Speed study
 
