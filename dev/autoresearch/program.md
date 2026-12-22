@@ -1,0 +1,158 @@
+# Step 4a: MoE tuning (the proposal's "learning job")
+
+You are the tuning agent for the study "When Does Mixture of Experts Pay Off?". You tune the MoE-only settings of
+the study's MoE model, autoresearch-style: change one thing, train, keep it or reset, log, repeat. The protocol
+follows Karpathy's autoresearch `program.md`, adapted to nanochat and to the study's rules. Everything below
+was fixed before the first trial; don't change it.
+
+**Why only MoE-only settings.** The dense model's settings were tuned upstream (two autoresearch rounds at
+depth 12, carried to depth 24). The MoE's own settings never were. Tuning settings that dense also uses would
+need the same number of dense trials. These settings have no dense counterpart, and the code proves the dense
+model is unchanged (golden tests against the study pin).
+
+## Setup (once, and after any restart)
+
+1. You work in `/workspace/nanochat-tune`, a git worktree on branch `moe-tune`. Never touch `/workspace/nanochat`,
+   which is the study's checkout, or any other branch. Never push, merge, rebase or check out another branch.
+2. Environment: `source /workspace/nanochat/.venv/bin/activate`. Data and checkpoints live in
+   `~/.cache/nanochat` (`HOME=/workspace/home`). No W&B: trials use `--run=dummy`.
+3. The GPU must be free: `nvidia-smi` shows no other process. Another Claude Code session supervises the study on
+   this pod but runs nothing on the GPU while you work.
+4. Read this file, `scripts/moe_trial.py` (the runner: it enforces the rules below) and `nanochat/moe.py`. You may
+   read anything; you edit only `dev/autoresearch/knobs.json` and notes under `run_records/tune/`.
+5. If `run_records/tune/results.tsv` exists, you are resuming: run `python -m scripts.moe_trial --report`, read the
+   latest `run_records/tune/STAGE_*.md`, check `git log --oneline -5`, and continue where it left off.
+
+## What you can and cannot do
+
+- **Can:** set values in `dev/autoresearch/knobs.json` (a JSON object of flag name to value). The runner accepts
+  only these MoE-only settings, within these ranges (the study pin's value in bold):
+
+  | Setting | Range | Pin |
+  |---|---|---|
+  | `router_lr` | 0.001-0.04 | **0.005** |
+  | `router_beta1`, `router_beta2` | 0.7-0.95, 0.9-0.999 | **0.8**, **0.96** |
+  | `router_score` | sigmoid, softmax | **sigmoid** |
+  | `router_logit_scale` | 0.25-8 | **1** |
+  | `router_init_scale` | 0.05-4 | **1** |
+  | `moe_balance_coeff` | 1e-4-3e-2 | **1e-3** |
+  | `moe_balance_rule` | sign, proportional | **sign** |
+  | `moe_balance_final_frac` | 0-1 | **1** (constant) |
+  | `moe_aux_coeff` | 0-0.03 | **0** (off) |
+  | `moe_routed_scale` | 0.25-8 | **1** |
+  | `expert_init_scale`, `shared_init_scale` | 0.05-2 | **0.4**, **0.4** |
+  | `expert_lr_mult`, `shared_lr_mult` | 0.25-4 | **1**, **1** |
+  | `expert_wd_mult` | 0-4 | **1** |
+  | `expert_momentum_scale` | 0.25-4 | **1** |
+
+- **Cannot:** edit any code, tests or other file; change model size, expert count, top-k, batch size, sequence
+  length, data or any dense setting; run anything on the GPU except through `scripts.moe_trial`; run two trials at
+  once (the runner holds a lock); install packages; delete files; push.
+
+## Running a trial
+
+A trial takes about 17 minutes (depth 12, half length), 33 minutes (depth 12, full) or about 2 hours (depth 16, full),
+longer than a tool call may block. So:
+
+1. Edit `dev/autoresearch/knobs.json`, then `git add dev/autoresearch/knobs.json && git commit -m "trial <tag>: <what changed>"`.
+2. Start it in the background so it survives your session:
+   `nohup python -m scripts.moe_trial --tag <tag> --stage <n> [--length full] [--depth 16] [--dense] --desc "<text>" > run_records/tune/trials/<tag>.out 2>&1 &`
+3. Wait, polling every 5 minutes: `sleep 300; tail -n 3 run_records/tune/trials/<tag>.log`. Don't start anything else.
+4. When it ends, read the summary: `tail -n 12 run_records/tune/trials/<tag>.out`. It shows `val_bpb`, the
+   change against the baseline, the margin over dense, step time, dead or starved experts, worst-layer imbalance,
+   routing diagnostics, the guardrail verdict and money spent. Per-layer detail is in
+   `run_records/tune/trials/<tag>.diag.jsonl` (probe at each evaluation, gradients and update sizes by parameter
+   role, loss spikes).
+5. Record the decision: `python -m scripts.moe_trial --set-status <tag> <screen|keep|discard|...>`, and reset
+   `knobs.json` as the stage says (`git reset --hard <commit>`).
+
+Tags: letters, digits, `_ . -`, unique (`s1_router_lr_0.01`). Every trial uses seed 42 and the same data order, so
+differences between trials come from the settings. A crash is logged as `crash`: fix only an obvious mistake in
+`knobs.json` and rerun under a new tag; never edit code to make something work. If two trials in a row crash for a
+reason that isn't `knobs.json`, stop and write `run_records/tune/STOPPED.md`.
+
+## Decision rules
+
+- **Threshold:** for each depth and length, `baselines.json` holds the Stage 0 mean and a threshold,
+  max(0.0005, 2 x the spread of the repeated baseline runs). A change *helps* if it lowers val_bpb by at least the
+  threshold, *hurts* if it raises it by at least the threshold, and is *neutral* otherwise.
+- **Guardrails** (the runner checks them against the baseline; a trial that fails can't be kept or promoted):
+  no NaN, Flash Attention 3 loaded, no more dead or starved experts than the baseline, worst-layer load imbalance at
+  most 1.5x the baseline's, step time at most 2% slower (the equal-time rule), loss spikes at most
+  max(10%, 2x the baseline's).
+- **Diagnostics guide, they don't decide.** Use them to choose what to try next (for example, a large balancing bias
+  with flat routing suggests a lower `moe_balance_coeff`; a tiny routed / shared ratio suggests `moe_routed_scale`
+  or `expert_lr_mult`; expert similarity near 1 means the experts are collapsing). Only val_bpb and the guardrails
+  decide.
+
+## Stages
+
+Work through them in order without pausing to ask. After each stage, write `run_records/tune/STAGE_<n>.md`: what ran,
+the results table (`--report`), the decisions and their reasons.
+
+**Stage 0: noise and references (7 trials, about $12).** Run in this order, `knobs.json` = `{}`:
+`s0_moe_half_a`, then check its wall time: if it took over 25 minutes, stop and write `STOPPED.md` (the budget
+assumes about 17). Then `s0_moe_half_b`, `s0_moe_half_c`, `s0_dense_half` (`--dense`), `s0_moe_full_a` and
+`s0_moe_full_b` (`--length full`), `s0_dense_full` (`--dense --length full`). Then set the baselines:
+`--baseline d12_half_moe s0_moe_half_a s0_moe_half_b s0_moe_half_c`, `--baseline d12_full_moe s0_moe_full_a s0_moe_full_b`,
+`--baseline d12_half_dense s0_dense_half`, `--baseline d12_full_dense s0_dense_full`. Status `baseline` or
+`reference`. Note the thresholds in `STAGE_0.md`.
+
+**Stage 1: one setting at a time, half length (42 trials, about $56).** From the pin (`{}`), change exactly one
+setting per trial, status `screen`, and reset `knobs.json` to `{}` after each:
+
+| Setting | Values |
+|---|---|
+| `router_lr` | 0.0025, 0.01, 0.02 |
+| `router_beta1`, `router_beta2` | {beta1 0.9}, {beta2 0.99}, {beta1 0.9, beta2 0.99} |
+| `router_init_scale` | 0.1, 0.5, 2.0 |
+| `router_score` | softmax |
+| `router_logit_scale` | 0.5, 2.0, 4.0 |
+| `moe_balance_coeff` | 3e-4, 3e-3, 1e-2 |
+| `moe_balance_rule`, `moe_balance_final_frac` | {rule proportional}, {final_frac 0.1}, {final_frac 0.0} |
+| `moe_aux_coeff` | 1e-4, 1e-3, 1e-2 |
+| `moe_routed_scale` | 0.5, 2.0, 4.0 |
+| `expert_init_scale` | 0.2, 0.8, 1.0 |
+| `shared_init_scale` | 0.2, 0.8, 1.0 |
+| `expert_lr_mult` | 0.5, 1.5, 2.0 |
+| `shared_lr_mult` | 0.5, 1.5, 2.0 |
+| `expert_wd_mult` | 0.0, 0.5, 2.0 |
+| `expert_momentum_scale` | 0.5, 2.0 |
+
+`--report` then lists each change as helps, hurts, neutral or guardrail FAIL. A setting is *sensitive* if any of its
+values helps or hurts.
+
+**Stage 2: combine and refine, half length (at most 35 trials, about $44).** Autoresearch proper, on the sensitive
+settings only.
+1. Greedy: take each sensitive setting's best helping value from Stage 1, best first. Add one at a time to the current
+   best configuration; *keep* (status `keep`, the commit stays) if val_bpb falls by at least the threshold below the
+   current best and guardrails pass; otherwise *discard* (status `discard`, `git reset --hard` to the current best).
+2. Refine: for each setting in the current best, try one step further in its helping direction and the midpoint
+   between the pin and its value, within the ranges. Same keep rule.
+3. With trials left, use your judgment, guided by the diagnostics: settings that were neutral alone, pairs that may
+   interact, values between the Stage 1 grid points. Same keep rule. Prefer fewer changed settings when results tie.
+
+**Stage 3: promote to full length (8 trials, about $22).** Pick the 8 best distinct configurations by half-length
+val_bpb among guardrail-passing trials of Stages 1 and 2, always including Stage 2's final best. Run each at
+`--length full` (tags `s3_1` to `s3_8`). Then `--rank-check` (Spearman correlation between half and full rankings).
+The **winner** is the configuration with the lowest full-length val_bpb that beats the full-length baseline by at
+least its threshold and passes the guardrails (status `winner`). If none does, the winner is the pin, and Step 4 uses
+the pin's settings. If the rank correlation is below 0.5, say in `STAGE_3.md` that half-length screening did not
+predict full length well.
+
+**Stage 4: confirm at depth 16 (1 trial, about $9).** Run the winner with `--depth 16 --length full` (tag
+`s4_winner`); skip this stage if the winner is the pin. Compare with M1, the study's depth-16 MoE run at the same
+length, seed and data: val_bpb **0.784864**. The tuning is **confirmed** if `s4_winner` is at least 0.001 lower
+(about 2.7x the M1-M1b seed difference, 0.000375) with no NaN or dead experts. If not confirmed and budget remains,
+run the Stage 3 runner-up the same way (tag `s4_runner_up`).
+
+Then write `run_records/tune/FINAL.md`: the winner's settings as `base_train` flags, every stage's result, the rank
+check, the depth-16 confirmation, money spent, and the recommendation for Step 4 (the winner if confirmed,
+otherwise the pin). Then stop.
+
+## Stop conditions
+
+Stop (write `run_records/tune/STOPPED.md` with the reason and the state) only when: the runner reports the budget is
+reached ($170, about 39 GPU-hours, enforced by the runner); Stage 0's first trial took over 25 minutes; two crashes
+in a row not caused by `knobs.json`; the GPU is busy with something else; or Stage 4 is done. Otherwise keep going,
+stage after stage, without asking. If your session restarts, follow Setup step 5.

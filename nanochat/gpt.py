@@ -43,6 +43,14 @@ class GPTConfig:
     top_k: int = 2               # active routed experts per token
     moe_last_n: int = -1         # use MoE only in the last N layers, dense MLP in the rest (-1 = all layers)
     moe_layers: str = ""         # "start:end": MoE only in layers start..end-1 (0-based), dense elsewhere. Overrides moe_last_n; "" = unused
+    # MoE-only tuning settings (Step 4a, see dev/autoresearch/program.md). The defaults reproduce the study pin exactly.
+    moe_router_score: str = "sigmoid"     # router score function: "sigmoid" or "softmax"
+    moe_router_logit_scale: float = 1.0   # router logits are multiplied by this before the score function
+    moe_router_init_scale: float = 1.0    # router gate init range, as a multiple of the attention init range
+    moe_routed_scale: float = 1.0         # the gated routed output is multiplied by this
+    moe_expert_init_scale: float = 0.4    # routed experts' w_up init range, as a multiple of the attention init range
+    moe_shared_init_scale: float = 0.4    # shared expert's w_up init range, same convention
+    moe_aux_coeff: float = 0.0            # DeepSeek-V3 sequence-wise balance loss weight (0 = off)
 
     def is_moe_layer(self, layer_idx):
         if self.num_experts == 0:
@@ -251,10 +259,11 @@ class GPT(nn.Module):
                 # MoE: same scheme as the dense MLP, applied per expert
                 # (up-projections play the role of c_fc => 0.4x, down-projections are zero like c_proj)
                 moe = block.mlp
-                torch.nn.init.uniform_(moe.router.gate.weight, -s, s)
-                torch.nn.init.uniform_(moe.experts.w_up, -s * 0.4, s * 0.4)
+                cfg = self.config
+                torch.nn.init.uniform_(moe.router.gate.weight, -s * cfg.moe_router_init_scale, s * cfg.moe_router_init_scale)
+                torch.nn.init.uniform_(moe.experts.w_up, -s * cfg.moe_expert_init_scale, s * cfg.moe_expert_init_scale)
                 torch.nn.init.zeros_(moe.experts.w_down)
-                torch.nn.init.uniform_(moe.shared_expert.w_up.weight, -s * 0.4, s * 0.4)
+                torch.nn.init.uniform_(moe.shared_expert.w_up.weight, -s * cfg.moe_shared_init_scale, s * cfg.moe_shared_init_scale)
                 torch.nn.init.zeros_(moe.shared_expert.w_down.weight)
                 # Load balancing buffers contain garbage after to_empty() from meta device
                 moe.router.expert_bias.zero_()
@@ -365,10 +374,10 @@ class GPT(nn.Module):
                 total += routed_params * inactive_fraction_num // self.config.num_experts
         return total
 
-    def update_moe_balancing(self, coeff=1e-3):
+    def update_moe_balancing(self, coeff=1e-3, rule="sign"):
         """Aux-loss-free expert load balancing. Call once per step, before optimizer.step().
         No-op for dense models."""
-        update_expert_biases(self.moe_routers(), coeff)
+        update_expert_biases(self.moe_routers(), coeff, rule)
 
     def get_moe_stats(self):
         """MoE routing stats for logging. Call BEFORE update_moe_balancing (which
@@ -441,7 +450,8 @@ class GPT(nn.Module):
             'active_total': total - moe_inactive,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5, router_lr=0.005):
+    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5, router_lr=0.005,
+                        router_betas=(0.8, 0.96), expert_lr_mult=1.0, shared_lr_mult=1.0, expert_wd_mult=1.0):
         model_dim = self.config.n_embd
         ddp, rank, local_rank, world_size = get_dist_info()
 
@@ -481,13 +491,23 @@ class GPT(nn.Module):
         if router_params:
             # No weight decay: decaying gate weights pushes routing scores toward sigmoid(0)=0.5,
             # a needless drift toward uniform routing.
-            param_groups.append(dict(kind='adamw', params=router_params, lr=router_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.0))
-        # Muon groups (matrix params, grouped by shape for stacking)
+            param_groups.append(dict(kind='adamw', params=router_params, lr=router_lr * dmodel_lr_scale, betas=tuple(router_betas), eps=1e-10, weight_decay=0.0, role='router'))
+        # Muon groups (matrix params, grouped by shape for stacking). Step 4a tags each group with a role so the routed
+        # experts and the shared expert can get their own LR / weight-decay multipliers (1.0 = the study pin).
+        moe_blocks = [b.mlp for b in self.transformer.h if isinstance(b.mlp, MoE)]
+        expert_ids = {id(p) for m in moe_blocks for p in m.experts.parameters()}
+        shared_ids = {id(p) for m in moe_blocks for p in m.shared_expert.parameters()}
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
+            roles = {"expert" if id(p) in expert_ids else "shared" if id(p) in shared_ids else "matrix" for p in group_params}
+            role = roles.pop() if len(roles) == 1 else "mixed"
+            assert role != "mixed" or (expert_lr_mult == shared_lr_mult == expert_wd_mult == 1.0), \
+                f"parameters of shape {tuple(shape)} mix roles, so expert/shared multipliers can't apply to them"
+            lr_mult = {"expert": expert_lr_mult, "shared": shared_lr_mult}.get(role, 1.0)
+            wd_mult = expert_wd_mult if role == "expert" else 1.0
             param_groups.append(dict(
-                kind='muon', params=group_params, lr=matrix_lr,
-                momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=weight_decay,
+                kind='muon', params=group_params, lr=matrix_lr * lr_mult,
+                momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=weight_decay * wd_mult, role=role, wd_mult=wd_mult,
             ))
 
         Factory = DistMuonAdamW if ddp else MuonAdamW

@@ -1,0 +1,213 @@
+"""
+Step 4a (MoE tuning): the MoE-only settings, the diagnostics and the trial runner.
+
+The golden values were recorded on CPU from the study pin (997dc75): 3 training steps of a tiny dense and a tiny
+MoE model. With every setting at its default the new code must reproduce them exactly, and so must a run with
+the diagnostics switched on (they only read the model).
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+import torch
+
+from nanochat.gpt import GPT, GPTConfig
+from nanochat.moe import MoE, update_expert_biases
+
+PIN = {"dense": {"losses": [5.545648574829102, 5.541177272796631, 5.563287258148193], "checksum": 37.22257483179439, "biases": []},
+       "moe": {"losses": [5.545648574829102, 5.541014671325684, 5.562615394592285], "checksum": 11.228674531319257,
+               "biases": [[-0.0010000000474974513, 0.003000000026077032, -0.003000000026077032, 0.0010000000474974513],
+                          [0.0010000000474974513, 0.0010000000474974513, -0.004000000189989805, 0.001999999862164259]]}}
+needs_compile = pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
+
+
+def tiny(moe=True, **extra):
+    torch.manual_seed(0)
+    cfg = GPTConfig(sequence_len=32, vocab_size=256, n_layer=2, n_head=2, n_kv_head=2, n_embd=128,
+                    **(dict(num_experts=4, top_k=1) if moe else {}), **extra)
+    with torch.device("meta"):
+        m = GPT(cfg)
+    m.to_empty(device="cpu")
+    m.init_weights()
+    return m
+
+
+def golden_run(moe, diag_path=None, **opt):
+    m = tiny(moe)
+    optimizer = m.setup_optimizer(**opt)
+    diag = None
+    if diag_path:
+        from nanochat.moe_diag import MoEDiag
+        diag = MoEDiag(m, optimizer, torch.randint(0, 256, (2, 32), generator=torch.Generator().manual_seed(9)), diag_path, grad_every=1)
+    g = torch.Generator().manual_seed(1)
+    losses = []
+    for step in range(3):
+        if diag:
+            diag.probe(step)
+        x = torch.randint(0, 256, (4, 32), generator=g)
+        y = torch.randint(0, 256, (4, 32), generator=g)
+        loss = m(x, y)
+        loss.backward()
+        m.update_moe_balancing(1e-3)
+        if diag:
+            diag.before_step(step)
+        optimizer.step()
+        if diag:
+            diag.after_step()
+            diag.on_train_loss(loss.item())
+        m.zero_grad(set_to_none=True)
+        losses.append(loss.item())
+    if diag:
+        diag.finish(0.0, 0.0)
+    return dict(losses=losses, checksum=sum(p.detach().double().sum().item() for p in m.parameters()),
+                biases=[r.expert_bias.tolist() for r in m.moe_routers()])
+
+
+@needs_compile
+@pytest.mark.parametrize("kind", ["dense", "moe"])
+def test_defaults_reproduce_the_study_pin(kind):
+    assert golden_run(kind == "moe") == PIN[kind]
+
+
+@needs_compile
+def test_diagnostics_do_not_change_training(tmp_path):
+    out = tmp_path / "diag.jsonl"
+    assert golden_run(True, diag_path=str(out)) == PIN["moe"]
+    kinds = [json.loads(l)["kind"] for l in out.read_text().splitlines()]
+    assert kinds.count("probe") == 3 and kinds.count("grads") == 3 and kinds[-1] == "final"
+    probe = [json.loads(l) for l in out.read_text().splitlines()][2]
+    assert {"max_imbalance", "dead_experts", "starved_experts", "flips", "similarity", "routed_shared_min"} <= set(probe["summary"])
+    assert probe["summary"]["flips"] is not None # the third probe compares with the second
+
+
+def test_router_score_and_logit_scale():
+    m = tiny(moe_router_score="softmax")
+    x = torch.randn(10, 128)
+    s = m.transformer.h[0].mlp.router.scores(x)
+    assert torch.allclose(s.sum(-1), torch.ones(10), atol=1e-6)
+    a, b = tiny(), tiny(moe_router_logit_scale=2.0)
+    r_a, r_b = a.transformer.h[0].mlp.router, b.transformer.h[0].mlp.router
+    assert torch.allclose(r_b.scores(x), torch.sigmoid(2 * r_a.gate(x).float()), atol=1e-6)
+
+
+def test_routed_scale_doubles_the_routed_output():
+    outs = {}
+    for scale in (1.0, 2.0):
+        m = tiny(moe_routed_scale=scale)
+        moe = m.transformer.h[0].mlp
+        torch.nn.init.normal_(moe.experts.w_down, std=0.02, generator=torch.Generator().manual_seed(3))
+        x = torch.randn(2, 5, 128, generator=torch.Generator().manual_seed(4))
+        outs[scale] = (moe(x) - moe.shared_expert(x.view(-1, 128)).view(2, 5, 128)).detach()
+    assert outs[1.0].abs().sum() > 0 and torch.allclose(outs[2.0], 2 * outs[1.0], atol=1e-6)
+
+
+def test_init_scales():
+    a, b = tiny(), tiny(moe_router_init_scale=0.5, moe_expert_init_scale=0.8, moe_shared_init_scale=0.2)
+    ma, mb = a.transformer.h[0].mlp, b.transformer.h[0].mlp
+    ratio = lambda p, q: (q.abs().max() / p.abs().max()).item()
+    assert ratio(ma.router.gate.weight, mb.router.gate.weight) == pytest.approx(0.5, rel=0.05)
+    assert ratio(ma.experts.w_up, mb.experts.w_up) == pytest.approx(2.0, rel=0.05)
+    assert ratio(ma.shared_expert.w_up.weight, mb.shared_expert.w_up.weight) == pytest.approx(0.5, rel=0.05)
+
+
+def test_sequence_balance_loss_reaches_only_the_router_gradient():
+    import nanochat.moe as moe_module
+    grads, outs = {}, {}
+    for coeff in (0.0, 0.1):
+        m = tiny(moe_aux_coeff=coeff)
+        moe = m.transformer.h[0].mlp
+        x = torch.randn(2, 16, 128, generator=torch.Generator().manual_seed(5))
+        y = moe(x)
+        y.sum().backward()
+        outs[coeff], grads[coeff] = y.detach(), moe.router.gate.weight.grad.clone()
+    assert torch.equal(outs[0.0], outs[0.1]) # the output is unchanged
+    assert not torch.allclose(grads[0.0], grads[0.1]) # the router gradient is not
+    assert moe_module.AUX_LOSS_GRAD_SCALE == 1.0
+
+
+def test_balance_rules():
+    m = tiny()
+    r = m.moe_routers()
+    for router in r:
+        router.tokens_per_expert_counter.copy_(torch.tensor([10.0, 30.0, 20.0, 20.0]))
+    update_expert_biases(r, 0.01, "proportional")
+    # mean 20: errors (+10, -10, 0, 0) / 20 * 0.01 = (+0.005, -0.005, 0, 0), already centered
+    assert torch.allclose(r[0].expert_bias, torch.tensor([0.005, -0.005, 0.0, 0.0]))
+    with pytest.raises(ValueError):
+        update_expert_biases(r, 0.01, "other")
+
+
+def test_optimizer_roles_and_multipliers():
+    m = tiny()
+    opt = m.setup_optimizer(matrix_lr=0.02, weight_decay=0.1, expert_lr_mult=2.0, shared_lr_mult=0.5, expert_wd_mult=3.0,
+                            router_betas=(0.9, 0.99))
+    roles = {}
+    for g in opt.param_groups:
+        roles.setdefault(g.get("role", "adamw"), []).append(g)
+    assert {"expert", "shared", "matrix", "router", "adamw"} <= set(roles)
+    assert all(g["lr"] == pytest.approx(0.04) and g["weight_decay"] == pytest.approx(0.3) and g["wd_mult"] == 3.0 for g in roles["expert"])
+    assert all(g["lr"] == pytest.approx(0.01) and g["weight_decay"] == pytest.approx(0.1) for g in roles["shared"])
+    assert all(g["lr"] == pytest.approx(0.02) for g in roles["matrix"])
+    assert roles["router"][0]["betas"] == (0.9, 0.99)
+    expert_ids = {id(p) for b in m.transformer.h for p in b.mlp.experts.parameters()}
+    assert {id(p) for g in roles["expert"] for p in g["params"]} == expert_ids
+
+
+def test_runner_rejects_settings_dense_models_share(tmp_path):
+    from scripts.moe_trial import load_knobs
+    f = tmp_path / "k.json"
+    f.write_text(json.dumps({"router_lr": 0.01, "expert_lr_mult": 2}))
+    assert load_knobs(str(f)) == {"router_lr": 0.01, "expert_lr_mult": 2}
+    for bad in ({"matrix_lr": 0.03}, {"weight_decay": 0.1}, {"router_score": 1.0}, {"router_score": "relu"}, {"router_lr": 0.5},
+                {"expert_wd_mult": -1.0}, {"moe_aux_coeff": True}):
+        f.write_text(json.dumps(bad))
+        with pytest.raises(SystemExit):
+            load_knobs(str(f))
+
+
+def test_runner_guardrails():
+    from scripts.moe_trial import guardrails
+    base = dict(dead_starved_max=0, max_imbalance=2.0, step_ms=1000.0, loss_spike=0.02)
+    ok = dict(val_bpb=0.9, nan=False, fa3=True, dead_starved=0, max_imbalance=2.5, step_ms=1015.0, loss_spike=0.05)
+    assert guardrails(ok, base) == ("PASS", [])
+    for k, v in (("dead_starved", 1), ("max_imbalance", 3.1), ("step_ms", 1030.0), ("loss_spike", 0.2), ("fa3", False), ("nan", True)):
+        verdict, reasons = guardrails(dict(ok, **{k: v}), base)
+        assert verdict == "FAIL" and reasons, k
+
+
+def test_runner_parses_the_training_log():
+    from scripts.moe_trial import parse_log
+    text = "\n".join(["Using Flash Attention 3"] + [f"step {s:05d}/00020 (5.00%) | loss: 7.0 | lrm: 1.00 | dt: {100 + s}.00ms | tok/sec: 1" for s in range(20)]
+                     + ["Step 00010 | Validation bpb: 1.500000", "Step 00020 | Validation bpb: 1.250000", "Peak memory usage: 2048.00MiB"])
+    r = parse_log(text)
+    assert r["val_bpb"] == 1.25 and r["curve"] == [(10, 1.5), (20, 1.25)] and r["step_ms"] == 115.0 and r["peak_gb"] == 2.0 and r["fa3"]
+
+
+def test_dense_run_refuses_moe_only_settings():
+    r = subprocess.run([sys.executable, "-m", "scripts.base_train", "--device-type=cpu", "--depth=4", "--num-iterations=1",
+                        "--expert-lr-mult=2"], capture_output=True, text=True)
+    assert r.returncode != 0 and "MoE-only settings changed for a dense model" in r.stderr
+
+
+@needs_compile
+def test_runner_end_to_end_on_cpu(tmp_path):
+    env = dict(os.environ, MOE_TRIAL_OUT=str(tmp_path))
+    run = lambda *a: subprocess.run([sys.executable, "-m", "scripts.moe_trial", *a], capture_output=True, text=True, env=env)
+    for tag in ("s0_a", "s0_b"):
+        r = run("--smoke", "--tag", tag, "--stage", "0")
+        assert r.returncode == 0 and "guardrails: PASS" in r.stdout, r.stdout + r.stderr
+    assert run("--baseline", "d12_half_moe", "s0_a", "s0_b").returncode == 0
+    knobs = tmp_path / "k.json"
+    knobs.write_text(json.dumps({"expert_lr_mult": 1.5, "moe_aux_coeff": 1e-3}))
+    r = run("--smoke", "--tag", "s1_x", "--stage", "1", "--knobs", str(knobs))
+    assert r.returncode == 0 and "delta_vs_baseline:" in r.stdout and "guardrails:" in r.stdout, r.stdout + r.stderr
+    assert run("--smoke", "--tag", "s1_x", "--stage", "1").returncode != 0 # tags are unique
+    assert run("--set-status", "s1_x", "keep").returncode == 0
+    rows = (tmp_path / "results.tsv").read_text().splitlines()
+    assert len(rows) == 4 and rows[-1].split("\t")[-2] == "keep"
+    trial = json.loads((tmp_path / "trials" / "s1_x.json").read_text())
+    assert "--expert-lr-mult=1.5" in trial["command"] and trial["result"]["dead_starved"] is not None
+    assert not (tmp_path / ".lock").exists()

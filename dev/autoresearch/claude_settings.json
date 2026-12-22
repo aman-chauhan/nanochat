@@ -1,0 +1,50 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(nohup python -m scripts.moe_trial:*)",
+      "Bash(python -m scripts.moe_trial:*)",
+      "Bash(sleep:*)",
+      "Bash(tail:*)",
+      "Bash(head:*)",
+      "Bash(cat:*)",
+      "Bash(grep:*)",
+      "Bash(ls:*)",
+      "Bash(wc:*)",
+      "Bash(nvidia-smi:*)",
+      "Bash(git status:*)",
+      "Bash(git log:*)",
+      "Bash(git diff:*)",
+      "Bash(git show:*)",
+      "Bash(git rev-parse:*)",
+      "Bash(git add dev/autoresearch/knobs.json)",
+      "Bash(git commit:*)",
+      "Bash(git reset --hard:*)",
+      "Edit(dev/autoresearch/knobs.json)",
+      "Write(dev/autoresearch/knobs.json)",
+      "Edit(run_records/tune/**)",
+      "Write(run_records/tune/**)"
+    ],
+    "deny": [
+      "Bash(git push:*)",
+      "Bash(git checkout:*)",
+      "Bash(git switch:*)",
+      "Bash(git merge:*)",
+      "Bash(git rebase:*)",
+      "Bash(git worktree:*)",
+      "Bash(git branch:*)",
+      "Bash(rm:*)",
+      "Bash(pip:*)",
+      "Bash(uv:*)",
+      "Bash(curl:*)",
+      "Bash(wget:*)",
+      "Edit(nanochat/**)",
+      "Write(nanochat/**)",
+      "Edit(scripts/**)",
+      "Write(scripts/**)",
+      "Edit(tests/**)",
+      "Write(tests/**)",
+      "Edit(dev/autoresearch/program.md)",
+      "Write(dev/autoresearch/program.md)"
+    ]
+  }
+}

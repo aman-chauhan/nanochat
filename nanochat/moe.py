@@ -62,11 +62,15 @@ class TopKRouter(nn.Module):
     top-k SELECTION only, while the returned gating weights use the raw scores,
     so balancing steers which experts fire but never distorts their output.
     """
-    def __init__(self, dim, num_experts, top_k):
+    def __init__(self, dim, num_experts, top_k, score="sigmoid", logit_scale=1.0):
         super().__init__()
         self.gate = Linear(dim, num_experts, bias=False)  # weight: (E, dim)
         self.num_experts = num_experts
         self.top_k = top_k
+        # Step 4a tuning settings (defaults = the study pin): score function and a scale on the logits
+        assert score in ("sigmoid", "softmax"), score
+        self.score = score
+        self.logit_scale = logit_scale
         # Load balancing state (persistent buffers => saved in checkpoints)
         self.register_buffer("expert_bias", torch.zeros(num_experts))
         self.register_buffer("tokens_per_expert_counter", torch.zeros(num_experts))
@@ -80,8 +84,20 @@ class TopKRouter(nn.Module):
             selected_experts:      (T, K)  indices of the selected experts
             num_tokens_per_expert: (E,)    how many (token, slot) pairs each expert received
         """
+        return self.route(x)[:3]
+
+    def scores(self, x):
+        """(T, E) fp32 routing scores. The default (sigmoid, logit scale 1) is the study pin's computation."""
         scores = self.gate(x)                    # (T, E)
-        scores = torch.sigmoid(scores.float())   # fp32: routing decisions are cheap (T*E) and tie-prone, keep them exact
+        if self.logit_scale != 1.0:
+            scores = scores * self.logit_scale
+        if self.score == "softmax":
+            return torch.softmax(scores.float(), dim=-1)
+        return torch.sigmoid(scores.float())     # fp32: routing decisions are cheap (T*E) and tie-prone, keep them exact
+
+    def route(self, x):
+        """forward() plus the full (T, E) scores, which the sequence-wise balance loss needs."""
+        scores = self.scores(x)
         # Bias affects expert SELECTION but not the gating weights
         biased_scores = scores + self.expert_bias
         # sorted=False: we don't care about the order of the K winners, skip the sort
@@ -96,7 +112,7 @@ class TopKRouter(nn.Module):
         # that val/inference forwards don't contaminate the balancing signal)
         if self.training:
             self.tokens_per_expert_counter += num_tokens_per_expert
-        return top_scores, selected_experts, num_tokens_per_expert
+        return top_scores, selected_experts, num_tokens_per_expert, scores
 
 
 def run_experts_grouped_mm(w_up, w_down, x, num_tokens_per_expert):
@@ -182,9 +198,13 @@ class MoE(nn.Module):
         active_experts = config.top_k + 1
         expert_hidden_dim = round(4 * dim / active_experts / 128) * 128
         self.expert_hidden_dim = expert_hidden_dim
-        self.router = TopKRouter(dim, config.num_experts, config.top_k)
+        self.router = TopKRouter(dim, config.num_experts, config.top_k,
+                                 score=config.moe_router_score, logit_scale=config.moe_router_logit_scale)
         self.experts = ExpertGroup(dim, expert_hidden_dim, config.num_experts)
         self.shared_expert = SharedExpert(dim, expert_hidden_dim)
+        # Step 4a tuning settings (defaults = the study pin)
+        self.routed_scale = config.moe_routed_scale  # multiplies the gated routed output
+        self.aux_coeff = config.moe_aux_coeff        # sequence-wise balance loss weight (0 = off)
 
     def forward(self, x):
         # x: (B, S, D). Notation: T = B*S tokens, K = top_k, E = num_experts.
@@ -192,13 +212,19 @@ class MoE(nn.Module):
         x_flat = x.view(-1, D)  # (T, D)
 
         # Route: each token picks its top-K experts
-        top_scores, selected_experts, num_tokens_per_expert = self.router(x_flat)
+        use_aux = self.aux_coeff > 0 and self.training
+        if use_aux:
+            top_scores, selected_experts, num_tokens_per_expert, scores = self.router.route(x_flat)
+        else:
+            top_scores, selected_experts, num_tokens_per_expert = self.router(x_flat)
 
         # Permute: sort the T*K (token, slot) assignments by expert id so each
         # expert's tokens form one contiguous block for grouped_mm.
         # stable=True keeps original token order within each expert's block.
         token_indices_sorted = torch.argsort(selected_experts.view(-1), stable=True)  # (T*K,)
         scores_sorted = top_scores.view(-1)[token_indices_sorted]                     # (T*K,)
+        if self.routed_scale != 1.0:
+            scores_sorted = scores_sorted * self.routed_scale
         # The flat index enumerates (token 0 slot 0), (token 0 slot 1), (token 1 slot 0), ...
         # so integer-dividing by K recovers the original token id.
         token_ids = token_indices_sorted // self.top_k                                # (T*K,)
@@ -221,11 +247,43 @@ class MoE(nn.Module):
         output = combined.view(B * S, self.top_k, D).sum(dim=1)  # (T, D)
 
         output = output + shared_output
+        if use_aux:
+            aux = sequence_balance_loss(scores, selected_experts, B, S, self.router.num_experts, self.top_k)
+            output = AuxLoss.apply(output, aux * self.aux_coeff)
         return output.view(B, S, D)
 
 
+# The main loss is divided by the gradient-accumulation steps before backward; base_train sets this to match,
+# so the balance loss weighs the same whatever the micro-batching.
+AUX_LOSS_GRAD_SCALE = 1.0
+
+
+class AuxLoss(torch.autograd.Function):
+    """Adds aux's gradient (AUX_LOSS_GRAD_SCALE) without changing the output, so the balance loss needs no
+    plumbing through GPT.forward (the same trick as Megatron's MoEAuxLossAutoScaler)."""
+    @staticmethod
+    def forward(ctx, output, aux):
+        ctx.aux_dtype, ctx.aux_device = aux.dtype, aux.device
+        return output.view_as(output)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output, torch.full((), AUX_LOSS_GRAD_SCALE, dtype=ctx.aux_dtype, device=ctx.aux_device)
+
+
+def sequence_balance_loss(scores, selected_experts, B, S, E, K):
+    """DeepSeek-V3's complementary sequence-wise balance loss (eqs. 17-20), averaged over the B sequences:
+    sum_i f_i * P_i with f_i = E/(K*S) * (tokens of the sequence choosing expert i) and P_i the mean of the
+    expert's normalized score over the sequence. Only P carries gradient (to the router)."""
+    s = scores.view(B, S, E)
+    p = (s / s.sum(dim=-1, keepdim=True)).mean(dim=1)                                     # (B, E)
+    chosen = torch.zeros(B * S, E, device=scores.device, dtype=s.dtype).scatter_(1, selected_experts, 1.0)
+    f = chosen.view(B, S, E).sum(dim=1) * (E / (K * S))                                   # (B, E)
+    return (f * p).sum(dim=-1).mean()
+
+
 @torch.no_grad()
-def update_expert_biases(routers, coeff=1e-3):
+def update_expert_biases(routers, coeff=1e-3, rule="sign"):
     """Auxiliary-loss-free load balancing update (DeepSeekV3), batched over layers.
 
     Underloaded experts get +coeff on their selection bias, overloaded -coeff.
@@ -242,7 +300,12 @@ def update_expert_biases(routers, coeff=1e-3):
         dist.all_reduce(counters)  # sum token counts across ranks, one op for all layers
     mean_counts = counters.mean(dim=-1, keepdim=True)                       # (L, 1)
     biases = torch.stack([r.expert_bias for r in routers])                  # (L, E)
-    biases = biases + coeff * torch.sign(mean_counts - counters)
+    if rule == "sign":
+        biases = biases + coeff * torch.sign(mean_counts - counters)
+    elif rule == "proportional": # Step 4a option: step in proportion to the relative load error
+        biases = biases + coeff * (mean_counts - counters) / mean_counts.clamp(min=1)
+    else:
+        raise ValueError(f"unknown balancing rule {rule}")
     biases = biases - biases.mean(dim=-1, keepdim=True)  # center to prevent drift
     for i, router in enumerate(routers):
         router.expert_bias.copy_(biases[i])

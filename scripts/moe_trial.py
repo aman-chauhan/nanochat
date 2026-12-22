@@ -1,0 +1,333 @@
+"""
+Step 4a trial runner (dev/autoresearch/program.md): one MoE training run with the settings in
+dev/autoresearch/knobs.json, summarized for the tuning agent. Rules live here, not in the agent's judgment:
+only MoE-only settings are accepted, one trial runs at a time, and nothing starts past the budget.
+
+  python -m scripts.moe_trial --tag s1_router_lr_0.01 --stage 1 --desc "router lr 0.01"         # d12, half length
+  python -m scripts.moe_trial --tag s3_best --stage 3 --length full
+  python -m scripts.moe_trial --tag s0_dense_half --stage 0 --dense
+  python -m scripts.moe_trial --baseline d12_half_moe s0_base_a s0_base_b s0_base_c              # Stage 0: set baselines
+  python -m scripts.moe_trial --set-status s1_router_lr_0.01 discard
+  python -m scripts.moe_trial --report                                                            # table, spend, Stage 1 sensitivity
+  python -m scripts.moe_trial --rank-check                                                        # Stage 3: half vs full ranking
+
+Outputs (untracked, on the network volume): run_records/tune/results.tsv, trials/<tag>.{log,json,diag.jsonl},
+baselines.json. The trial's checkpoint is deleted after it ends.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+OUT = os.environ.get("MOE_TRIAL_OUT", "run_records/tune")
+KNOBS = "dev/autoresearch/knobs.json"
+STEPS = {(12, "half"): 840, (12, "full"): 1680, (16, "half"): 1792, (16, "full"): 3584}
+TIMEOUT_MIN = {(12, "half"): 45, (12, "full"): 80, (16, "half"): 130, (16, "full"): 240}
+RATE_USD_PER_HOUR = 4.39
+BUDGET_USD = 170.0
+# The only settings the agent may change: MoE-only, so the dense model is untouched (dense settings were tuned upstream)
+ALLOWED = {
+    "router_lr": float, "router_beta1": float, "router_beta2": float, "router_score": str, "router_logit_scale": float,
+    "router_init_scale": float, "moe_routed_scale": float, "expert_init_scale": float, "shared_init_scale": float,
+    "moe_aux_coeff": float, "moe_balance_coeff": float, "moe_balance_rule": str, "moe_balance_final_frac": float,
+    "expert_lr_mult": float, "shared_lr_mult": float, "expert_wd_mult": float, "expert_momentum_scale": float,
+}
+# Allowed ranges (inclusive); the study pin's values are inside every range
+RANGES = {
+    "router_lr": (0.001, 0.04), "router_beta1": (0.7, 0.95), "router_beta2": (0.9, 0.999), "router_logit_scale": (0.25, 8.0),
+    "router_init_scale": (0.05, 4.0), "moe_routed_scale": (0.25, 8.0), "expert_init_scale": (0.05, 2.0), "shared_init_scale": (0.05, 2.0),
+    "moe_aux_coeff": (0.0, 0.03), "moe_balance_coeff": (1e-4, 3e-2), "moe_balance_final_frac": (0.0, 1.0),
+    "expert_lr_mult": (0.25, 4.0), "shared_lr_mult": (0.25, 4.0), "expert_wd_mult": (0.0, 4.0), "expert_momentum_scale": (0.25, 4.0),
+}
+CHOICES = {"router_score": ("sigmoid", "softmax"), "moe_balance_rule": ("sign", "proportional")}
+# Guardrails against the Stage 0 baseline of the same depth and length
+STEP_TIME_LIMIT = 1.02      # at most 2% slower per step (equal-time rule)
+IMBALANCE_LIMIT = 1.5       # worst-layer max/mean load at most 1.5x the baseline's
+SPIKE_FLOOR = 0.10          # loss spike allowed up to max(10%, 2x the baseline's)
+COLUMNS = ["tag", "stage", "depth", "length", "model", "val_bpb", "delta", "margin_vs_dense", "step_ms", "peak_gb",
+           "dead_starved", "unused_share", "max_imbalance", "routed_shared_min", "flips", "similarity", "loss_spike",
+           "guardrails", "wall_min", "spent_usd", "knobs", "status", "description"]
+
+
+def path(*p):
+    return os.path.join(OUT, *p)
+
+
+def read_results():
+    if not os.path.exists(path("results.tsv")):
+        return []
+    with open(path("results.tsv")) as f:
+        lines = f.read().splitlines()
+    return [dict(zip(COLUMNS, l.split("\t"))) for l in lines[1:] if l.strip()]
+
+
+def write_results(rows):
+    with open(path("results.tsv"), "w") as f:
+        f.write("\t".join(COLUMNS) + "\n")
+        for r in rows:
+            f.write("\t".join(str(r.get(c, "")).replace("\t", " ") for c in COLUMNS) + "\n")
+
+
+def spent_usd(rows=None):
+    rows = read_results() if rows is None else rows
+    return sum(float(r["wall_min"] or 0) for r in rows) / 60 * RATE_USD_PER_HOUR
+
+
+def load_knobs(file):
+    with open(file) as f:
+        knobs = json.load(f)
+    bad = sorted(set(knobs) - set(ALLOWED))
+    if bad:
+        sys.exit(f"Not allowed in {file}: {bad}. Only MoE-only settings: {sorted(ALLOWED)}")
+    for k, v in knobs.items():
+        if isinstance(v, bool) or not isinstance(v, (ALLOWED[k], int) if ALLOWED[k] is float else ALLOWED[k]):
+            sys.exit(f"{k} must be {ALLOWED[k].__name__}, got {v!r}")
+        if k in RANGES and not RANGES[k][0] <= v <= RANGES[k][1]:
+            sys.exit(f"{k}={v} is outside its allowed range {RANGES[k]}")
+        if k in CHOICES and v not in CHOICES[k]:
+            sys.exit(f"{k} must be one of {CHOICES[k]}")
+    return knobs
+
+
+def train_command(args, knobs, diag):
+    steps = STEPS[(args.depth, args.length)]
+    if args.smoke: # tiny CPU run, plumbing only
+        cmd = ["--device-type=cpu", "--depth=4", "--max-seq-len=64", "--device-batch-size=2", "--total-batch-size=256",
+               "--num-iterations=12", "--eval-every=3", "--eval-tokens=1024"]
+    else:
+        cmd = [f"--depth={args.depth}", "--device-batch-size=32", "--total-batch-size=524288", f"--num-iterations={steps}",
+               f"--eval-every={steps // 4}"]
+    cmd += ["--core-metric-every=-1", "--sample-every=-1", "--save-every=-1", "--run=dummy", f"--model-tag=tune_{args.tag}"]
+    if not args.dense:
+        cmd += ["--num-experts=8", "--top-k=1", f"--moe-diag-out={diag}"]
+        cmd += [f"--{k.replace('_', '-')}={v}" for k, v in sorted(knobs.items())]
+    return [sys.executable, "-m", "scripts.base_train"] + cmd
+
+
+def parse_log(text):
+    curve = [(int(s), float(v)) for s, v in re.findall(r"^Step (\d+) \| Validation bpb: ([\d.]+)", text, re.M)]
+    dts = [float(d) for s, d in re.findall(r"^step (\d+)/\d+ .*?\| dt: ([\d.]+)ms", text, re.M) if int(s) > 10]
+    peak = re.search(r"^Peak memory usage: ([\d.]+)MiB", text, re.M)
+    return dict(curve=curve, val_bpb=curve[-1][1] if curve else None,
+                step_ms=statistics.median(dts) if dts else None,
+                peak_gb=float(peak.group(1)) / 1024 if peak else None,
+                fa3="Using Flash Attention 3" in text)
+
+
+def parse_diag(file):
+    out = dict(probe=None, final=None, grads=None)
+    if os.path.exists(file):
+        for line in open(file):
+            r = json.loads(line)
+            out[r["kind"]] = r # keep the last of each kind
+    return out
+
+
+def baseline_key(depth, length, dense):
+    return f"d{depth}_{length}_{'dense' if dense else 'moe'}"
+
+
+def load_baselines():
+    return json.load(open(path("baselines.json"))) if os.path.exists(path("baselines.json")) else {}
+
+
+def guardrails(res, base):
+    """Returns (verdict, reasons). Without a baseline only NaN and FA3 are checked."""
+    reasons = []
+    if res["val_bpb"] is None or res.get("nan"):
+        reasons.append("no val_bpb or NaN loss")
+    if not res["fa3"] and not res.get("smoke"):
+        reasons.append("Flash Attention 3 did not load")
+    if base:
+        if res["dead_starved"] is not None and res["dead_starved"] > base["dead_starved_max"]:
+            reasons.append(f"dead or starved experts {res['dead_starved']} > baseline {base['dead_starved_max']}")
+        if res["max_imbalance"] is not None and res["max_imbalance"] > IMBALANCE_LIMIT * base["max_imbalance"]:
+            reasons.append(f"worst-layer imbalance {res['max_imbalance']:.3f} > {IMBALANCE_LIMIT}x baseline {base['max_imbalance']:.3f}")
+        if res["step_ms"] and base.get("step_ms") and res["step_ms"] > STEP_TIME_LIMIT * base["step_ms"]:
+            reasons.append(f"step {res['step_ms']:.0f} ms > {STEP_TIME_LIMIT}x baseline {base['step_ms']:.0f} ms")
+        if res["loss_spike"] is not None and res["loss_spike"] > max(SPIKE_FLOOR, 2 * base["loss_spike"]):
+            reasons.append(f"loss spike {res['loss_spike']:.3f} > max({SPIKE_FLOOR}, 2x baseline {base['loss_spike']:.3f})")
+    return ("PASS" if not reasons else "FAIL"), reasons
+
+
+def run_trial(args):
+    os.makedirs(path("trials"), exist_ok=True)
+    rows = read_results()
+    if any(r["tag"] == args.tag for r in rows):
+        sys.exit(f"Tag {args.tag} already used; pick a new one.")
+    if spent_usd(rows) >= BUDGET_USD:
+        sys.exit(f"Budget reached: ${spent_usd(rows):.2f} of ${BUDGET_USD:.0f}. Stop and report (program.md).")
+    lock = path(".lock")
+    if os.path.exists(lock):
+        pid = int(open(lock).read().strip() or 0)
+        try:
+            os.kill(pid, 0)
+            sys.exit(f"Trial already running (pid {pid}). One trial at a time.")
+        except OSError:
+            pass # stale lock
+    with open(lock, "w") as f:
+        f.write(str(os.getpid()))
+    try:
+        knobs = {} if args.dense else load_knobs(args.knobs)
+        diag = path("trials", f"{args.tag}.diag.jsonl")
+        cmd = train_command(args, knobs, diag)
+        log = path("trials", f"{args.tag}.log")
+        print(f"trial {args.tag}: {' '.join(cmd[3:])}", flush=True)
+        t0 = time.time()
+        with open(log, "w") as f:
+            try:
+                rc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=TIMEOUT_MIN[(args.depth, args.length)] * 60).returncode
+            except subprocess.TimeoutExpired:
+                rc = "timeout"
+        wall_min = (time.time() - t0) / 60
+        from nanochat.common import get_base_dir
+        shutil.rmtree(os.path.join(get_base_dir(), "base_checkpoints", f"tune_{args.tag}"), ignore_errors=True)
+        text = open(log).read()
+        res = parse_log(text)
+        d = parse_diag(diag)
+        s = (d["probe"] or {}).get("summary", {})
+        res.update(smoke=args.smoke, nan=(d["final"] or {}).get("nan", False), rc=rc,
+                   loss_spike=(d["final"] or {}).get("loss_spike"),
+                   dead_starved=(s["dead_experts"] + s["starved_experts"]) if s else None,
+                   unused_share=s.get("unused_share_max"), max_imbalance=s.get("max_imbalance"),
+                   routed_shared_min=s.get("routed_shared_min"), flips=s.get("flips"), similarity=s.get("similarity"),
+                   grads=(d["grads"] or {}).get("roles"))
+        if rc != 0:
+            res["val_bpb"] = None
+        bases = load_baselines()
+        base = bases.get(baseline_key(args.depth, args.length, args.dense))
+        dense = bases.get(baseline_key(args.depth, args.length, True))
+        verdict, reasons = guardrails(res, None if args.dense else base)
+        res["delta"] = res["val_bpb"] - base["val_bpb"] if base and res["val_bpb"] is not None else None
+        res["margin_vs_dense"] = dense["val_bpb"] - res["val_bpb"] if dense and res["val_bpb"] is not None and not args.dense else None
+        rows = read_results()
+        f6 = lambda v: "" if v is None else f"{v:.6f}"
+        f3 = lambda v: "" if v is None else f"{v:.3f}"
+        row = dict(tag=args.tag, stage=args.stage, depth=args.depth, length=args.length, model="dense" if args.dense else "moe",
+                   val_bpb=f6(res["val_bpb"]), delta=f6(res["delta"]), margin_vs_dense=f6(res["margin_vs_dense"]),
+                   step_ms=f3(res["step_ms"]), peak_gb=f3(res["peak_gb"]),
+                   dead_starved="" if res["dead_starved"] is None else res["dead_starved"],
+                   unused_share=f3(res["unused_share"]), max_imbalance=f3(res["max_imbalance"]),
+                   routed_shared_min=f3(res["routed_shared_min"]), flips=f3(res["flips"]), similarity=f3(res["similarity"]),
+                   loss_spike=f3(res["loss_spike"]), guardrails=verdict if res["val_bpb"] is not None else "CRASH",
+                   wall_min=f"{wall_min:.2f}", spent_usd="", knobs=json.dumps(knobs, sort_keys=True, separators=(",", ":")),
+                   status="crash" if res["val_bpb"] is None else "", description=args.desc)
+        rows.append(row)
+        row["spent_usd"] = f"{spent_usd(rows):.2f}"
+        write_results(rows)
+        json.dump(dict(row=row, result=res, reasons=reasons, command=cmd, baseline=base), open(path("trials", f"{args.tag}.json"), "w"), indent=2)
+        print(f"val_bpb: {row['val_bpb'] or 'none'}")
+        print(f"val_curve: {', '.join(f'{v:.4f}' for _, v in res['curve'])}")
+        print(f"delta_vs_baseline: {row['delta'] or 'n/a'}")
+        print(f"margin_vs_dense: {row['margin_vs_dense'] or 'n/a'}")
+        print(f"step_ms: {row['step_ms']}  peak_gb: {row['peak_gb']}  wall_min: {wall_min:.1f}")
+        print(f"dead_or_starved_experts: {row['dead_starved']}  unused_share_max: {row['unused_share']}  max_imbalance: {row['max_imbalance']}")
+        print(f"routed_shared_min: {row['routed_shared_min']}  flips: {row['flips']}  similarity: {row['similarity']}  loss_spike: {row['loss_spike']}")
+        print(f"guardrails: {row['guardrails']}" + (f" ({'; '.join(reasons)})" if reasons else ""))
+        print(f"spent_usd: {row['spent_usd']} of {BUDGET_USD:.0f}")
+        if rc != 0:
+            print(f"crashed (exit {rc}); last lines of {log}:\n" + "\n".join(text.splitlines()[-30:]))
+    finally:
+        os.remove(lock)
+
+
+def make_baseline(key, tags):
+    trials = [json.load(open(path("trials", f"{t}.json"))) for t in tags]
+    res = [t["result"] for t in trials]
+    vals = [r["val_bpb"] for r in res]
+    assert None not in vals, "a baseline trial crashed"
+    spread = max(vals) - min(vals) if len(vals) > 1 else 0.0
+    base = dict(tags=tags, val_bpb=statistics.mean(vals), spread=spread, threshold=max(0.0005, 2 * spread),
+                step_ms=statistics.mean(r["step_ms"] for r in res if r["step_ms"]) if any(r["step_ms"] for r in res) else None)
+    if not key.endswith("dense"):
+        base.update(dead_starved_max=max(r["dead_starved"] or 0 for r in res), max_imbalance=max(r["max_imbalance"] for r in res),
+                    loss_spike=max(r["loss_spike"] for r in res))
+    bases = load_baselines()
+    bases[key] = base
+    json.dump(bases, open(path("baselines.json"), "w"), indent=2)
+    print(f"baseline {key}: {json.dumps(base)}")
+
+
+def set_status(tag, status):
+    assert status in ("keep", "discard", "screen", "crash", "baseline", "reference", "winner"), status
+    rows = read_results()
+    hit = [r for r in rows if r["tag"] == tag]
+    assert hit, f"no trial {tag}"
+    hit[0]["status"] = status
+    write_results(rows)
+    print(f"{tag}: {status}")
+
+
+def report():
+    rows = read_results()
+    bases = load_baselines()
+    print(f"spent ${spent_usd(rows):.2f} of ${BUDGET_USD:.0f} over {len(rows)} trials; baselines: "
+          + ", ".join(f"{k} {v['val_bpb']:.6f} (threshold {v['threshold']:.4f})" for k, v in bases.items()))
+    for r in rows:
+        print(f"{r['tag']:<34} s{r['stage']} d{r['depth']} {r['length']:<4} {r['val_bpb'] or 'crash':<9} delta {r['delta'] or '-':<10}"
+              f" {r['guardrails']:<5} {r['status']:<8} {r['knobs']}")
+    s1 = [r for r in rows if r["stage"] == "1" and r["delta"]]
+    thr = bases.get("d12_half_moe", {}).get("threshold")
+    if s1 and thr:
+        print(f"\nStage 1 sensitivity (threshold {thr:.4f}): helps <= -{thr:.4f}, hurts >= +{thr:.4f}")
+        for r in sorted(s1, key=lambda r: float(r["delta"])):
+            d = float(r["delta"])
+            verdict = "helps" if d <= -thr and r["guardrails"] == "PASS" else "hurts" if d >= thr else "neutral" if r["guardrails"] == "PASS" else "guardrail FAIL"
+            print(f"  {r['knobs']:<50} {d:+.6f}  {verdict}")
+
+
+def rank_check():
+    """Stage 3: Spearman rank correlation between half- and full-length val_bpb for the configurations run at both."""
+    rows = [r for r in read_results() if r["depth"] == "12" and r["model"] == "moe" and r["val_bpb"]]
+    half = {r["knobs"]: float(r["val_bpb"]) for r in rows if r["length"] == "half"}
+    full = {r["knobs"]: float(r["val_bpb"]) for r in rows if r["length"] == "full"}
+    both = sorted(set(half) & set(full))
+    if len(both) < 3:
+        sys.exit(f"Only {len(both)} configurations at both lengths.")
+    rank = lambda xs: {k: i for i, k in enumerate(sorted(both, key=lambda k: xs[k]))}
+    rh, rf = rank(half), rank(full)
+    n = len(both)
+    rho = 1 - 6 * sum((rh[k] - rf[k]) ** 2 for k in both) / (n * (n * n - 1))
+    for k in sorted(both, key=lambda k: full[k]):
+        print(f"  full {full[k]:.6f} (rank {rf[k] + 1})  half {half[k]:.6f} (rank {rh[k] + 1})  {k}")
+    print(f"spearman_rho: {rho:.3f} over {n} configurations")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--tag")
+    p.add_argument("--stage", type=int, choices=[0, 1, 2, 3, 4])
+    p.add_argument("--length", choices=["half", "full"], default="half")
+    p.add_argument("--depth", type=int, choices=[12, 16], default=12)
+    p.add_argument("--dense", action="store_true", help="dense reference run (no MoE settings)")
+    p.add_argument("--knobs", default=KNOBS)
+    p.add_argument("--desc", default="")
+    p.add_argument("--smoke", action="store_true", help="tiny CPU run, for tests only")
+    p.add_argument("--baseline", nargs="+", metavar=("KEY", "TAG"), help="set a baseline from Stage 0 trials")
+    p.add_argument("--set-status", nargs=2, metavar=("TAG", "STATUS"))
+    p.add_argument("--report", action="store_true")
+    p.add_argument("--rank-check", action="store_true")
+    args = p.parse_args()
+    os.makedirs(OUT, exist_ok=True)
+    if args.baseline:
+        return make_baseline(args.baseline[0], args.baseline[1:])
+    if args.set_status:
+        return set_status(*args.set_status)
+    if args.report:
+        return report()
+    if args.rank_check:
+        return rank_check()
+    if not args.tag or args.stage is None:
+        p.error("--tag and --stage are required for a trial")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.tag):
+        p.error("tag: letters, digits, _ . - only")
+    run_trial(args)
+
+
+if __name__ == "__main__":
+    main()

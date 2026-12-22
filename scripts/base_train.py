@@ -72,6 +72,24 @@ parser.add_argument("--unembedding-lr", type=float, default=0.008, help="learnin
 parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for the Muon optimizer (for weights)")
 parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
 parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars (resid_lambdas, x0_lambdas)")
+# MoE-only tuning settings (Step 4a, dev/autoresearch/program.md). Every default reproduces the study pin exactly.
+parser.add_argument("--router-beta1", type=float, default=0.8, help="MoE: router gate Adam beta1")
+parser.add_argument("--router-beta2", type=float, default=0.96, help="MoE: router gate Adam beta2")
+parser.add_argument("--router-score", type=str, default="sigmoid", choices=["sigmoid", "softmax"], help="MoE: router score function")
+parser.add_argument("--router-logit-scale", type=float, default=1.0, help="MoE: router logits are multiplied by this before the score function")
+parser.add_argument("--router-init-scale", type=float, default=1.0, help="MoE: router gate init range, as a multiple of the attention init range")
+parser.add_argument("--moe-routed-scale", type=float, default=1.0, help="MoE: the gated routed output is multiplied by this")
+parser.add_argument("--expert-init-scale", type=float, default=0.4, help="MoE: routed experts' w_up init range, as a multiple of the attention init range")
+parser.add_argument("--shared-init-scale", type=float, default=0.4, help="MoE: shared expert's w_up init range, same convention")
+parser.add_argument("--moe-aux-coeff", type=float, default=0.0, help="MoE: DeepSeek-V3 sequence-wise balance loss weight (0 = off)")
+parser.add_argument("--moe-balance-rule", type=str, default="sign", choices=["sign", "proportional"], help="MoE: balancing bias update rule")
+parser.add_argument("--moe-balance-final-frac", type=float, default=1.0, help="MoE: the balancing step falls linearly to this fraction of --moe-balance-coeff by the end (1 = constant)")
+parser.add_argument("--expert-lr-mult", type=float, default=1.0, help="MoE: routed experts' Muon LR, as a multiple of --matrix-lr")
+parser.add_argument("--shared-lr-mult", type=float, default=1.0, help="MoE: shared expert's Muon LR, as a multiple of --matrix-lr")
+parser.add_argument("--expert-wd-mult", type=float, default=1.0, help="MoE: routed experts' weight decay, as a multiple of the scheduled weight decay")
+parser.add_argument("--expert-momentum-scale", type=float, default=1.0, help="MoE: routed experts' Muon momentum is 1 - (1 - scheduled momentum) * this")
+parser.add_argument("--moe-diag-out", type=str, default="", help="MoE: write diagnostics (probe at each eval, gradients, final) to this JSONL file ('' = off)")
+parser.add_argument("--moe-diag-grad-every", type=int, default=100, help="MoE: gradient and update diagnostics every N steps")
 parser.add_argument("--router-lr", type=float, default=0.005, help="learning rate for the MoE router gate (Adam). Swept at d16: flat optimum around 0.0025-0.01, sharply worse >= 0.04")
 parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
@@ -89,6 +107,12 @@ parser.add_argument("--model-tag", type=str, default=None, help="override model 
 args = parser.parse_args()
 assert args.moe_last_n == -1 or 1 <= args.moe_last_n <= args.depth, f"--moe-last-n must be -1 or between 1 and --depth ({args.depth})"
 assert args.moe_last_n == -1 or args.num_experts > 0, "--moe-last-n needs --num-experts > 0"
+MOE_ONLY_DEFAULTS = dict(router_beta1=0.8, router_beta2=0.96, router_score="sigmoid", router_logit_scale=1.0, router_init_scale=1.0,
+                         moe_routed_scale=1.0, expert_init_scale=0.4, shared_init_scale=0.4, moe_aux_coeff=0.0, moe_balance_rule="sign",
+                         moe_balance_final_frac=1.0, expert_lr_mult=1.0, shared_lr_mult=1.0, expert_wd_mult=1.0, expert_momentum_scale=1.0)
+if args.num_experts == 0:
+    changed = [k for k, v in MOE_ONLY_DEFAULTS.items() if getattr(args, k) != v]
+    assert not changed, f"MoE-only settings changed for a dense model: {changed}"
 if args.moe_layers:
     from nanochat.gpt import parse_moe_layers
     _start, _end = parse_moe_layers(args.moe_layers)
@@ -156,6 +180,9 @@ def build_model_meta(depth):
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
         num_experts=args.num_experts, top_k=args.top_k, moe_last_n=args.moe_last_n, moe_layers=args.moe_layers,
+        moe_router_score=args.router_score, moe_router_logit_scale=args.router_logit_scale, moe_router_init_scale=args.router_init_scale,
+        moe_routed_scale=args.moe_routed_scale, moe_expert_init_scale=args.expert_init_scale,
+        moe_shared_init_scale=args.shared_init_scale, moe_aux_coeff=args.moe_aux_coeff,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -341,6 +368,8 @@ optimizer = model.setup_optimizer(
     embedding_lr=args.embedding_lr * batch_lr_scale,
     scalar_lr=args.scalar_lr * batch_lr_scale,
     router_lr=args.router_lr * batch_lr_scale,
+    router_betas=(args.router_beta1, args.router_beta2),
+    expert_lr_mult=args.expert_lr_mult, shared_lr_mult=args.shared_lr_mult, expert_wd_mult=args.expert_wd_mult,
     # Muon hyperparameters
     matrix_lr=args.matrix_lr * batch_lr_scale,
     weight_decay=weight_decay_scaled,
@@ -442,6 +471,13 @@ grad_accum_steps = total_batch_size // world_tokens_per_fwdbwd
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
+import nanochat.moe as moe_module
+moe_module.AUX_LOSS_GRAD_SCALE = 1.0 / grad_accum_steps # the balance loss is normalized like the main loss
+moe_diag = None
+if args.moe_diag_out and args.num_experts > 0:
+    from nanochat.moe_diag import MoEDiag
+    probe_idx = next(build_val_loader())[0][:4] # fixed probe batch: the first 4 val sequences
+    moe_diag = MoEDiag(orig_model, optimizer, probe_idx, args.moe_diag_out, args.moe_diag_grad_every)
 
 # Go!
 while True:
@@ -456,6 +492,8 @@ while True:
         with disable_fp8(model):
             val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
+        if moe_diag is not None:
+            moe_diag.probe(step, val_bpb)
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
         wandb_run.log({
@@ -555,11 +593,18 @@ while True:
         group["lr"] = group["initial_lr"] * lrm
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
-            group["weight_decay"] = muon_weight_decay
+            if group.get("role") == "expert" and args.expert_momentum_scale != 1.0:
+                group["momentum"] = 1 - (1 - muon_momentum) * args.expert_momentum_scale
+            group["weight_decay"] = muon_weight_decay * group.get("wd_mult", 1.0)
     # MoE: log routing stats (sparingly, they sync) and update the balancing biases.
     # Stats are read BEFORE the balancing update, which resets the token counters.
     moe_stats = orig_model.get_moe_stats() if step % 100 == 0 else {}
-    orig_model.update_moe_balancing(args.moe_balance_coeff)
+    balance_coeff = args.moe_balance_coeff
+    if args.moe_balance_final_frac != 1.0:
+        balance_coeff = balance_coeff * (1 + (args.moe_balance_final_frac - 1) * step / num_iterations)
+    orig_model.update_moe_balancing(balance_coeff, args.moe_balance_rule)
+    if moe_diag is not None:
+        moe_diag.before_step(step)
     if scaler is not None:
         scaler.unscale_(optimizer)
         # In distributed training, all ranks must agree on whether to skip the step.
@@ -572,8 +617,12 @@ while True:
         scaler.update()
     else:
         optimizer.step()
+    if moe_diag is not None:
+        moe_diag.after_step()
     model.zero_grad(set_to_none=True)
     train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
+    if moe_diag is not None:
+        moe_diag.on_train_loss(train_loss_f)
     synchronize()
     t1 = time.time()
     dt = t1 - t0
@@ -634,6 +683,8 @@ while True:
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
 print0(f"Total training time: {total_training_time/60:.2f}m")
+if moe_diag is not None:
+    moe_diag.finish(total_training_time / 60, get_max_memory() / 1024 / 1024)
 if val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
 
