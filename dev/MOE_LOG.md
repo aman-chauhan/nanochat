@@ -11,7 +11,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 | Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`; the agent moves to it after Stage 1) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only (2026-12-22, same $230 stop); 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $27.52 after 15 trials, Stage 1 at 8 of 42 (09:37) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $39.22 after 22 trials, Stage 1 at 15 of 42 (12:37) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -924,6 +924,21 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Worst case about $222 of $230;** if the runner reaches $230 first, the Stage 4 runner-up run is what gets cut. `FINAL.md` expected around 2026-12-24 08:00-10:30 UTC.
 - **The agent switches itself, without waiting.** It was told by tmux message and confirmed: after Stage 1's last trial and `STAGE_1.md`, `git reset --hard step4a-2c-base2` (a fast-forward from `50815e2`), re-read `program.md`, continue into Stage 2 with `c6f9d52` as reset base, and keep going without waiting for anyone. The pause asked for at 10:12 is cancelled.
 - **When `STAGE_1.md` appears,** this session copies the tracked settings into the agent's live `.claude/settings.local.json`, which removes the paper-reading allows and denies `curl` and the skill again.
+
+### 2026-12-22 12:37: Step 4a check 4, Stage 1 at 15 of 42
+
+- **Spend:** runner $39.22 over 22 trials (7 in Stage 0, 15 in Stage 1); the 16th Stage 1 screen (`moe_balance_coeff` 1e-2) is running. Pod time since the first trial is 9.41 h ($41.31), 5% ($2.09) above the runner: the gaps between trials, about 1.3 minutes each, which the runner doesn't charge.
+- **Since check 3:**
+  - `router_logit_scale` 0.5: -0.000504, so it **helps**, by 0.000004 over the threshold. It is the first helping setting.
+  - `router_init_scale` 2.0 hurts (+0.001331).
+  - `router_score` softmax hurts (+0.002902).
+  - `router_logit_scale` 2.0 and 4.0 hurt (+0.001495, +0.006030).
+  - `moe_balance_coeff` 3e-4 is neutral (-0.000106).
+  - `moe_balance_coeff` 3e-3 is a **guardrail FAIL on step time** (1,174 ms against the 1,171 ms limit, 1.02 x 1,148). Its val_bpb was +0.000175, neutral.
+- **Pattern so far:** the router prefers smaller logits and smaller init (logit scale 0.5 helps; init 0.1 and 0.5 are just short), and every larger setting hurts.
+- **Step-time margin is thin.** Pin-equivalent trials run from 1,138 to 1,174 ms, so the 2% limit (1,171 ms) can be crossed by run-to-run variation. Noted for review, not acted on: the rule stands.
+- **Paper reading:** 8 summaries and a ranked `INDEX.md` in `run_records/tune/papers/` (OLMoE, ST-MoE, Default MoE, global-batch balancing, aux-loss-free balancing, DECO, MSSP, quantile balancing). The agent's diagnosis: edge-layer experts are dead, not starved; their gates collapse while the bias keeps their token share, so it favours gate-side ideas over load-side ones.
+- **Disk** 126 of 373 GB (34%). Watcher running. `moe-tune` not pushed: HEAD is a trial commit.
 
 ## Speed study
 
