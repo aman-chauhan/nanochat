@@ -153,6 +153,6 @@ otherwise the pin). Then stop.
 ## Stop conditions
 
 Stop (write `run_records/tune/STOPPED.md` with the reason and the state) only when: the runner reports the budget is
-reached ($170, about 39 GPU-hours, enforced by the runner); Stage 0's first trial took over 25 minutes; two crashes
+reached ($210, about 48 GPU-hours, enforced by the runner; raised from $170 by the user on 2026-12-22 because trials take about 23 minutes, not 17); Stage 0's first trial took over 25 minutes; two crashes
 in a row not caused by `knobs.json`; the GPU is busy with something else; or Stage 4 is done. Otherwise keep going,
 stage after stage, without asking. If your session restarts, follow Setup step 5.

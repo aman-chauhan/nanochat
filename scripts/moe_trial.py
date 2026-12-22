@@ -29,7 +29,7 @@ KNOBS = "dev/autoresearch/knobs.json"
 STEPS = {(12, "half"): 840, (12, "full"): 1680, (16, "half"): 1792, (16, "full"): 3584}
 TIMEOUT_MIN = {(12, "half"): 45, (12, "full"): 80, (16, "half"): 130, (16, "full"): 240}
 RATE_USD_PER_HOUR = 4.39
-BUDGET_USD = 170.0
+BUDGET_USD = 210.0
 # The only settings the agent may change: MoE-only, so the dense model is untouched (dense settings were tuned upstream)
 ALLOWED = {
     "router_lr": float, "router_beta1": float, "router_beta2": float, "router_score": str, "router_logit_scale": float,
