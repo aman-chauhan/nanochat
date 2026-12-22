@@ -131,8 +131,8 @@ setting per trial, status `screen`, and reset `knobs.json` to `{}` after each:
 
 **Stage 2: combine and refine, half length (at most 20 trials, about $32; the runner enforces the cap).** Autoresearch
 proper, on the sensitive settings only. Changed on 2026-12-22 by the user from at most 35, to give Stage 2c more trials.
-0. First, one check of the new code base (`step4a-2c-base3`), not counted in the 20: `knobs.json` = `{}`, tag
-   `s0_moe_half_base3`, `--stage 0`, status `reference`. It must land within the threshold of the half-length
+0. First, one check of the new code base (`step4a-2c-base4`), not counted in the 20: `knobs.json` = `{}`, tag
+   `s0_moe_half_base4`, `--stage 0`, status `reference`. It must land within the threshold of the half-length
    baseline's val_bpb and within 0.5% of its step time (1,148 ms). If not, stop and write `STOPPED.md`.
 1. Greedy: take each sensitive setting's best helping value from Stage 1, best first. Add one at a time to the current
    best configuration; *keep* (status `keep`, the commit stays) if its equal-time delta is at least the threshold
@@ -219,6 +219,6 @@ otherwise the pin). Then stop.
 ## Stop conditions
 
 Stop (write `run_records/tune/STOPPED.md` with the reason and the state) only when: the runner reports the budget is
-reached ($230, about 52 GPU-hours, enforced by the runner; raised from $170 by the user on 2026-12-22, to $210 because trials take about 23 minutes, not 17, then to $230 for Stage 2c); Stage 0's first trial took over 25 minutes; two crashes
+reached ($250, about 57 GPU-hours, enforced by the runner; raised from $170 by the user on 2026-12-22, to $210 because trials take about 23 minutes, not 17, then to $230 for Stage 2c, then to $250 for the 12 Stage 1 reruns after the supervisor's CPU tests slowed them); Stage 0's first trial took over 25 minutes; two crashes
 in a row not caused by `knobs.json` (or, in Stage 2c, by your variant); the GPU is busy with something else; or Stage 4 is done. Otherwise keep going,
 stage after stage, without asking or waiting for anyone's go-ahead. If your session restarts, follow Setup step 5.
