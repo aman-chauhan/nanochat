@@ -55,12 +55,13 @@ SPIKE_FLOOR = 0.10          # loss spike allowed up to max(10%, 2x the baseline'
 # Stage 2c (approved by the user on 2026-12-22): the agent may edit nanochat/moe.py, behind --moe-variant
 STAGES = ["0", "1", "2", "2c", "3", "4"]
 VARIANT_STAGES = ("2c", "3", "4")   # stages that may use a code variant or a changed moe.py
-STAGE_2C_MAX_TRIALS = 12
+STAGE_2_MAX_TRIALS = 20
+STAGE_2C_MAX_TRIALS = 40
+SIZE_LIMIT = 0.01          # total and active parameters and FLOPs per token within 1% of the baseline
 STAGE_3_MAX_VARIANTS = 2
-CODE_BASE_TAG = os.environ.get("MOE_TRIAL_CODE_BASE", "step4a-2c-base")   # git tag on the scaffold commit; diffs and moe.py changes are measured from it
+CODE_BASE_TAG = os.environ.get("MOE_TRIAL_CODE_BASE", "step4a-2c-base2")   # git tag on the scaffold commit; diffs and moe.py changes are measured from it
 CODE_FILES_ALLOWED = {"nanochat/moe.py", KNOBS}
 # Approval of a kept variant's moe.py (sha256), written by the supervising session after the user's review; outside the worktree
-APPROVALS = os.environ.get("MOE_TRIAL_APPROVALS", "/workspace/nanochat/run_records/step4a_approvals/stage2c_approved.txt")
 COLUMNS = ["tag", "stage", "depth", "length", "model", "val_bpb", "delta", "margin_vs_dense", "step_ms", "peak_gb",
            "dead_starved", "unused_share", "max_imbalance", "routed_shared_min", "flips", "similarity", "loss_spike",
            "guardrails", "wall_min", "spent_usd", "knobs", "status", "description"]
@@ -132,7 +133,10 @@ def parse_log(text):
     curve = [(int(s), float(v)) for s, v in re.findall(r"^Step (\d+) \| Validation bpb: ([\d.]+)", text, re.M)]
     dts = [float(d) for s, d in re.findall(r"^step (\d+)/\d+ .*?\| dt: ([\d.]+)ms", text, re.M) if int(s) > 10]
     peak = re.search(r"^Peak memory usage: ([\d.]+)MiB", text, re.M)
+    num = lambda pat: (lambda m: float(m.group(1).replace(",", "")) if m else None)(re.search(pat, text, re.M))
     return dict(curve=curve, val_bpb=curve[-1][1] if curve else None,
+                params_total=num(r"^total\s*: ([\d,]+)"), params_active=num(r"^active_total\s*: ([\d,]+)"),
+                flops_per_token=num(r"^Estimated FLOPs per token: ([\d.e+-]+)"),
                 step_ms=statistics.median(dts) if dts else None,
                 peak_gb=float(peak.group(1)) / 1024 if peak else None,
                 fa3="Using Flash Attention 3" in text)
@@ -155,6 +159,12 @@ def load_baselines():
     return json.load(open(path("baselines.json"))) if os.path.exists(path("baselines.json")) else {}
 
 
+def base_size(base):
+    """Parameter counts and FLOPs per token of the baseline, from its first trial's log ({} if unavailable)."""
+    log = path("trials", f"{base['tags'][0]}.log") if base.get("tags") else None
+    return parse_log(open(log).read()) if log and os.path.exists(log) else {}
+
+
 def guardrails(res, base):
     """Returns (verdict, reasons). Without a baseline only NaN and FA3 are checked."""
     reasons = []
@@ -171,6 +181,10 @@ def guardrails(res, base):
             reasons.append(f"step {res['step_ms']:.0f} ms > {STEP_TIME_LIMIT}x baseline {base['step_ms']:.0f} ms")
         if res["loss_spike"] is not None and res["loss_spike"] > max(SPIKE_FLOOR, 2 * base["loss_spike"]):
             reasons.append(f"loss spike {res['loss_spike']:.3f} > max({SPIKE_FLOOR}, 2x baseline {base['loss_spike']:.3f})")
+        size = base_size(base)
+        for k in ("params_total", "params_active", "flops_per_token"):
+            if res.get(k) and size.get(k) and abs(res[k] / size[k] - 1) > SIZE_LIMIT:
+                reasons.append(f"{k} {res[k]:.4g} is more than {SIZE_LIMIT:.0%} from the baseline's {size[k]:.4g}")
     return ("PASS" if not reasons else "FAIL"), reasons
 
 
@@ -191,22 +205,20 @@ def code_changed():
 
 
 def check_stage_rules(args, knobs, rows):
-    """Stage 2c rules that don't need a trial: where variants may run, trial caps, the user's review."""
+    """Rules that don't need a trial: where variants may run, trial caps."""
     variant = bool(knobs.get("moe_variant"))
     changed = code_changed()
     if (variant or changed) and args.stage not in VARIANT_STAGES:
         sys.exit(f"Stage {args.stage} must run the pin's code: no moe_variant, and nanochat/moe.py as at {CODE_BASE_TAG}.")
+    if args.stage == "2" and sum(r["stage"] == "2" for r in rows) >= STAGE_2_MAX_TRIALS:
+        sys.exit(f"Stage 2 has used its {STAGE_2_MAX_TRIALS} trials.")
     if args.stage == "2c" and sum(r["stage"] == "2c" for r in rows) >= STAGE_2C_MAX_TRIALS:
         sys.exit(f"Stage 2c has used its {STAGE_2C_MAX_TRIALS} trials.")
-    if args.stage in ("3", "4") and variant:
-        if not os.path.exists(APPROVALS) or sha256("nanochat/moe.py") not in open(APPROVALS).read().split():
-            sys.exit(f"This nanochat/moe.py (sha256 {sha256('nanochat/moe.py')[:12]}) is not approved for Stage {args.stage}. "
-                     "Write STAGE_2c.md and wait for the user's review (program.md, Stage 2c).")
-        if args.stage == "3":
-            used = {r["knobs"] for r in rows if r["stage"] == "3" and '"moe_variant":' in r["knobs"]}
-            key = json.dumps(knobs, sort_keys=True, separators=(",", ":"))
-            if key not in used and len(used) >= STAGE_3_MAX_VARIANTS:
-                sys.exit(f"Stage 3 may include at most {STAGE_3_MAX_VARIANTS} configurations with a code variant.")
+    if args.stage == "3" and variant:
+        used = {r["knobs"] for r in rows if r["stage"] == "3" and '"moe_variant":' in r["knobs"]}
+        key = json.dumps(knobs, sort_keys=True, separators=(",", ":"))
+        if key not in used and len(used) >= STAGE_3_MAX_VARIANTS:
+            sys.exit(f"Stage 3 may include at most {STAGE_3_MAX_VARIANTS} configurations with a code variant.")
     return variant or changed
 
 

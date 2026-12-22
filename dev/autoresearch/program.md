@@ -79,7 +79,7 @@ reason that isn't `knobs.json`, stop and write `run_records/tune/STOPPED.md`.
 - **Guardrails** (the runner checks them against the baseline; a trial that fails can't be kept or promoted):
   no NaN, Flash Attention 3 loaded, no more dead or starved experts than the baseline, worst-layer load imbalance at
   most 1.5x the baseline's, step time at most 2% slower (the equal-time rule), loss spikes at most
-  max(10%, 2x the baseline's).
+  max(10%, 2x the baseline's), total and active parameters and FLOPs per token within 1% of the baseline's.
 - **Diagnostics guide, they don't decide.** Use them to choose what to try next (for example, a large balancing bias
   with flat routing suggests a lower `moe_balance_coeff`; a tiny routed / shared ratio suggests `moe_routed_scale`
   or `expert_lr_mult`; expert similarity near 1 means the experts are collapsing). Only val_bpb and the guardrails
@@ -122,8 +122,8 @@ setting per trial, status `screen`, and reset `knobs.json` to `{}` after each:
 `--report` then lists each change as helps, hurts, neutral or guardrail FAIL. A setting is *sensitive* if any of its
 values helps or hurts.
 
-**Stage 2: combine and refine, half length (at most 35 trials, about $44).** Autoresearch proper, on the sensitive
-settings only.
+**Stage 2: combine and refine, half length (at most 20 trials, about $32; the runner enforces the cap).** Autoresearch
+proper, on the sensitive settings only. Changed on 2026-12-22 by the user from at most 35, to give Stage 2c more trials.
 1. Greedy: take each sensitive setting's best helping value from Stage 1, best first. Add one at a time to the current
    best configuration; *keep* (status `keep`, the commit stays) if val_bpb falls by at least the threshold below the
    current best and guardrails pass; otherwise *discard* (status `discard`, `git reset --hard` to the current best).
@@ -132,36 +132,52 @@ settings only.
 3. With trials left, use your judgment, guided by the diagnostics: settings that were neutral alone, pairs that may
    interact, values between the Stage 1 grid points. Same keep rule. Prefer fewer changed settings when results tie.
 
-**Stage 2c: controlled code changes, half length (at most 12 trials, about $25).** Added on 2026-12-22 with the
-user's approval. Some problems are out of the settings' reach. The router has no weight decay, and no setting reaches
-its weights. Study runs lost experts in edge layers (M4b layer 1; LAST8 layer 15, 2 of 8 experts dead by step 2,000):
-aux-loss-free balancing keeps their token share normal while their gate falls to zero. Here you may change code, in
-one file only.
-1. **Scope:** edit only `nanochat/moe.py`, and only the router (`TopKRouter`), the balancing step
-   (`update_expert_biases`, called every training step) and how routed and shared outputs combine in `MoE.forward`.
-   Examples: router weight decay applied in the balancing step, reviving an expert whose gate stays near zero, a
-   router z-loss, clamping or decaying the selection bias, normalizing the routed vs shared gate. Never change expert
-   count, top-k, expert sizes, active parameters or FLOPs, and never edit any other file.
+**Stage 2c: code changes to the MoE layer, half length (at most 40 trials, about $65; the runner enforces the cap).**
+Added on 2026-12-22 with the user's approval, widened and raised from 12 trials the same day. Some problems are out of
+the settings' reach. The router has no weight decay, and no setting reaches its weights. Study runs lost experts in
+edge layers (M4b layer 1; LAST8 layer 15, 2 of 8 experts dead by step 2,000; here layer 0, and layer 11 at full
+length): aux-loss-free balancing keeps their token share normal while their gate falls to zero. Here you change
+code, in one file only. Your paper summaries from Stage 1 (`run_records/tune/papers/`) are there to use; paper reading
+itself ended with Stage 1.
+1. **Scope:** edit only `nanochat/moe.py`, and only the MoE layer:
+   - the router (`TopKRouter`), the balancing step (`update_expert_biases`, called every training step) and how
+     routed and shared outputs combine in `MoE.forward`. Examples: router weight decay applied in the balancing step,
+     reviving an expert whose gate stays near zero, a router z-loss, clamping or decaying the selection bias,
+     normalizing the routed vs shared gate;
+   - the experts' and shared expert's **activation** (now relu^2 in `run_experts_grouped_mm`, `run_experts_for_loop`
+     and `SharedExpert.forward`), only functions without weights (GELU, SiLU, relu^p, leaky relu^2, ...);
+   - **normalization** in the MoE layer: inside it, or in place of the RMSNorm in front of it (`MoE.prenorm`, which
+     `Block.forward` calls), only norms without learned weights;
+   - the **initialization** of the MoE layer's weights (router, experts, shared expert) in `MoE.init_variant`, which
+     `GPT.init_weights` calls after the layer's default init: distribution, nonzero `w_down`, per-expert or
+     per-layer differences.
+   Hyperparameters of these (a power, a slope, an eps, a fixed scale) are variant arguments, which later trials may
+   tune. Never change expert count, top-k or expert width, never add parameters, and never edit any other file. Gated
+   activations (SwiGLU, GeGLU) are out: at this width the gate matrix adds 26% to total parameters. The runner
+   enforces sizes: total and active parameters and FLOPs per token within 1% of the baseline (a guardrail).
 2. **Behind a variant:** each idea is registered in `VARIANTS` in `nanochat/moe.py` with its arguments' allowed
-   ranges, and runs only under `if self.variant == "<name>":` (MoE, router) or `router.variant` (balancing step).
-   The empty variant is the pin's code path and must stay byte-for-byte unchanged in behavior. Select it in
-   `knobs.json` with `moe_variant` and `moe_variant_args` (a JSON object).
-3. **One idea per trial,** from Stage 2's final best configuration. Commit `nanochat/moe.py` and `knobs.json`
-   together (`git add nanochat/moe.py dev/autoresearch/knobs.json`), with the idea and the diagnostic that motivated it
-   in the message. Run with `--stage 2c`, tags `s2c_<name>`.
+   ranges, and runs only under `if self.variant == "<name>":` (MoE, TopKRouter, ExpertGroup and SharedExpert all
+   hold it; pass it to the `run_experts_*` functions if needed) or `router.variant` (balancing step). The empty
+   variant is the pin's code path and must stay byte-for-byte unchanged in behavior. Select it in `knobs.json` with
+   `moe_variant` and `moe_variant_args` (a JSON object).
+3. **One idea per trial, building on what is kept.** Start from Stage 2's final best configuration. A kept idea stays
+   in `moe.py`; to build on it, register a new variant that includes it (with its arguments) plus the next idea.
+   Later trials may also tune a kept variant's arguments or merge two kept ideas. Commit `nanochat/moe.py` and
+   `knobs.json` together (`git add nanochat/moe.py dev/autoresearch/knobs.json`), with the idea, the diagnostic that
+   motivated it and the paper it came from, if any, in the message. Run with `--stage 2c`, tags `s2c_<name>`.
 4. **The runner's code gate** runs first, on CPU, uncharged: only `nanochat/moe.py` and `knobs.json` may differ from
-   the git tag `step4a-2c-base`; everything must be committed; the dense and default-MoE golden tests must pass; a CPU
-   smoke trial with your knobs must run. If it fails, the trial doesn't start: fix the code and try again (gate
+   the git tag `step4a-2c-base2`; everything must be committed; the dense and default-MoE golden tests must pass; a
+   CPU smoke trial with your knobs must run. If it fails, the trial doesn't start: fix the code and try again (gate
    failures don't count as trials). It takes about 5 minutes when `moe.py` has changed.
 5. **Keep rule:** as in Stage 2 (val_bpb at least the threshold below the current best, guardrails pass, including
-   the 2% step-time limit and no more dead or starved experts). Discard: `git reset --hard` to the current best,
-   which also restores `moe.py`.
+   the 2% step-time limit, the 1% size limit and no more dead or starved experts). Discard: `git reset --hard` to
+   the current best, which also restores `moe.py`.
 6. **Crashes:** a crash caused by your variant may be fixed and rerun under a new tag. It doesn't count toward the
-   two-crash stop, but every GPU trial counts toward the 12 (the runner enforces the cap).
+   two-crash stop, but every GPU trial counts toward the 40.
 7. Write `STAGE_2c.md`: every variant tried, the diff of each kept variant, the diagnostics before and after, and the
-   results table. **If a variant was kept, the user reviews it before Stage 3 runs it:** the runner refuses Stage 3
-   and 4 trials with a variant until the supervising session records the user's approval of that `moe.py`. Don't
-   wait idle: run Stage 3's settings-only configurations first, then the variant ones once approved.
+   results table. Then go straight on to Stage 3: no review step, nobody's go-ahead is needed. The supervising
+   session reviews kept variants while you work and reports them to the user; the user decides on adoption after
+   `FINAL.md`.
 
 **Stage 3: promote to full length (8 trials, about $22).** Pick the 8 best distinct configurations by half-length
 val_bpb among guardrail-passing trials of Stages 1, 2 and 2c, always including Stage 2's final best and Stage 2c's
@@ -187,4 +203,4 @@ otherwise the pin). Then stop.
 Stop (write `run_records/tune/STOPPED.md` with the reason and the state) only when: the runner reports the budget is
 reached ($230, about 52 GPU-hours, enforced by the runner; raised from $170 by the user on 2026-12-22, to $210 because trials take about 23 minutes, not 17, then to $230 for Stage 2c); Stage 0's first trial took over 25 minutes; two crashes
 in a row not caused by `knobs.json` (or, in Stage 2c, by your variant); the GPU is busy with something else; or Stage 4 is done. Otherwise keep going,
-stage after stage, without asking. Waiting for the user's review of a Stage 2c variant is not a stop. If your session restarts, follow Setup step 5.
+stage after stage, without asking or waiting for anyone's go-ahead. If your session restarts, follow Setup step 5.

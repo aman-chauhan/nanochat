@@ -49,9 +49,11 @@ import torch.nn.functional as F
 
 # Step 4a Stage 2c: code variants. Each entry maps a name to its arguments' allowed values: (low, high) for a
 # number, or a tuple of strings. The empty name is the study pin's code path, which must stay unchanged: a
-# variant's code runs only under `if self.variant == "<name>":` in MoE / TopKRouter, or `router.variant` in
-# update_expert_biases (called every training step). The runner checks the dense and default-MoE golden tests
-# before any trial with a changed moe.py.
+# variant's code runs only under `if self.variant == "<name>":` in MoE, TopKRouter, ExpertGroup or SharedExpert
+# (each holds the variant), or `router.variant` in update_expert_biases (called every training step). Two hooks in
+# gpt.py reach MoE layers only: MoE.prenorm (the norm in front of the layer) and MoE.init_variant (called after
+# the layer's default init). The runner checks the dense and default-MoE golden tests before any trial with a
+# changed moe.py.
 VARIANTS = {}
 
 
@@ -237,7 +239,16 @@ class MoE(nn.Module):
         self.aux_coeff = config.moe_aux_coeff        # sequence-wise balance loss weight (0 = off)
         # Step 4a Stage 2c code variant ("" = the pin's code path); the router holds it too, for the balancing step
         self.variant, self.variant_args = check_variant(config.moe_variant, config.moe_variant_args)
-        self.router.variant, self.router.variant_args = self.variant, self.variant_args
+        for m in (self.router, self.experts, self.shared_expert):
+            m.variant, m.variant_args = self.variant, self.variant_args
+
+    def prenorm(self, x):
+        """The norm in front of this layer, called by Block.forward. "" = the pin's RMSNorm (gpt.norm)."""
+        return F.rms_norm(x, (x.size(-1),))
+
+    def init_variant(self, s):
+        """Called by GPT.init_weights after this layer's default init (s = the attention init bound). "" = no change."""
+        pass
 
     def forward(self, x):
         # x: (B, S, D). Notation: T = B*S tokens, K = top_k, E = num_experts.

@@ -81,7 +81,8 @@
       "Edit(nanochat/ui.html)",
       "Write(nanochat/ui.html)",
       "Write(nanochat/moe.py)",
-      "Bash(git tag:*)"
+      "Bash(git tag:*)",
+      "Skill(read-arxiv-paper)"
     ]
   }
 }

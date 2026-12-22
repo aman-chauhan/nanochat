@@ -178,7 +178,8 @@ class Block(nn.Module):
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
-        x = x + self.mlp(norm(x))
+        # Step 4a Stage 2c hook: an MoE layer supplies its own input norm (MoE.prenorm, the same RMSNorm by default)
+        x = x + self.mlp(self.mlp.prenorm(x) if isinstance(self.mlp, MoE) else norm(x))
         return x
 
 
@@ -270,6 +271,7 @@ class GPT(nn.Module):
                 # Load balancing buffers contain garbage after to_empty() from meta device
                 moe.router.expert_bias.zero_()
                 moe.router.tokens_per_expert_counter.zero_()
+                moe.init_variant(s)  # Step 4a Stage 2c hook: a no-op unless a code variant re-initializes this layer
             else:
                 torch.nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)  # 0.4x init scale for c_fc
                 torch.nn.init.zeros_(block.mlp.c_proj.weight)

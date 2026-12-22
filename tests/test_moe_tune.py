@@ -105,6 +105,22 @@ def test_routed_scale_doubles_the_routed_output():
     assert outs[1.0].abs().sum() > 0 and torch.allclose(outs[2.0], 2 * outs[1.0], atol=1e-6)
 
 
+def test_stage_2c_hooks_reach_only_moe_layers(monkeypatch):
+    from nanochat.gpt import norm
+    x = torch.randn(2, 8, 128)
+    assert torch.equal(tiny().transformer.h[0].mlp.prenorm(x), norm(x)) # the default is the pin's RMSNorm
+    ref = tiny(moe_layers="1:2") # layer 0 dense, layer 1 MoE
+    monkeypatch.setattr(MoE, "init_variant", lambda self, s: [p.data.fill_(0.5) for p in self.parameters()])
+    monkeypatch.setattr(MoE, "prenorm", lambda self, x: 2 * x)
+    m = tiny(moe_layers="1:2")
+    for (n, p), q in zip(m.named_parameters(), ref.parameters()):
+        assert torch.equal(p, q) == (not n.startswith("transformer.h.1.mlp.")), n # only the MoE layer's init changed
+    calls = []
+    monkeypatch.setattr(MoE, "prenorm", lambda self, x: calls.append(1) or x)
+    m(torch.randint(0, 256, (1, 32)))
+    assert len(calls) == 1 # Block.forward asks the one MoE layer for its input norm
+
+
 def test_init_scales():
     a, b = tiny(), tiny(moe_router_init_scale=0.5, moe_expert_init_scale=0.8, moe_shared_init_scale=0.2)
     ma, mb = a.transformer.h[0].mlp, b.transformer.h[0].mlp
@@ -179,12 +195,27 @@ def test_runner_guardrails():
         assert verdict == "FAIL" and reasons, k
 
 
+def test_size_guardrail(monkeypatch):
+    import scripts.moe_trial as mt
+    size = dict(params_total=1000.0, params_active=500.0, flops_per_token=3000.0)
+    monkeypatch.setattr(mt, "base_size", lambda base: size)
+    base = dict(dead_starved_max=0, max_imbalance=2.0, step_ms=1000.0, loss_spike=0.02, tags=["b"])
+    ok = dict(val_bpb=0.9, nan=False, fa3=True, dead_starved=0, max_imbalance=2.0, step_ms=1000.0, loss_spike=0.02,
+              params_total=1009.0, params_active=496.0, flops_per_token=3020.0)
+    assert mt.guardrails(ok, base) == ("PASS", [])
+    for k, v in (("params_total", 1011.0), ("params_active", 494.0), ("flops_per_token", 3040.0)):
+        verdict, reasons = mt.guardrails(dict(ok, **{k: v}), base)
+        assert verdict == "FAIL" and k in reasons[0], k
+
+
 def test_runner_parses_the_training_log():
     from scripts.moe_trial import parse_log
-    text = "\n".join(["Using Flash Attention 3"] + [f"step {s:05d}/00020 (5.00%) | loss: 7.0 | lrm: 1.00 | dt: {100 + s}.00ms | tok/sec: 1" for s in range(20)]
+    text = "\n".join(["Using Flash Attention 3", "total                   : 484,516,322", "active_total            : 286,335,458",
+                      "Estimated FLOPs per token: 7.601383e+08"] + [f"step {s:05d}/00020 (5.00%) | loss: 7.0 | lrm: 1.00 | dt: {100 + s}.00ms | tok/sec: 1" for s in range(20)]
                      + ["Step 00010 | Validation bpb: 1.500000", "Step 00020 | Validation bpb: 1.250000", "Peak memory usage: 2048.00MiB"])
     r = parse_log(text)
     assert r["val_bpb"] == 1.25 and r["curve"] == [(10, 1.5), (20, 1.25)] and r["step_ms"] == 115.0 and r["peak_gb"] == 2.0 and r["fa3"]
+    assert (r["params_total"], r["params_active"], r["flops_per_token"]) == (484516322, 286335458, 7.601383e8)
 
 
 def test_dense_run_refuses_moe_only_settings():
@@ -238,8 +269,6 @@ def test_dense_run_refuses_a_variant():
 def test_stage_rules(monkeypatch, tmp_path):
     import types
     import scripts.moe_trial as mt
-    approvals = tmp_path / "approved.txt"
-    monkeypatch.setattr(mt, "APPROVALS", str(approvals))
     monkeypatch.setattr(mt, "code_changed", lambda: False)
     a = lambda stage: types.SimpleNamespace(stage=stage)
     v = {"moe_variant": "t"}
@@ -248,12 +277,14 @@ def test_stage_rules(monkeypatch, tmp_path):
         with pytest.raises(SystemExit, match="must run the pin's code"):
             mt.check_stage_rules(a(stage), v, [])
     assert mt.check_stage_rules(a("2c"), v, []) is True
-    with pytest.raises(SystemExit, match="used its 12 trials"):
-        mt.check_stage_rules(a("2c"), v, [{"stage": "2c", "knobs": ""}] * 12)
-    with pytest.raises(SystemExit, match="not approved"):
-        mt.check_stage_rules(a("3"), v, [])
-    approvals.write_text(mt.sha256("nanochat/moe.py") + "\n")
-    assert mt.check_stage_rules(a("3"), v, []) is True
+    assert mt.check_stage_rules(a("2"), {}, [{"stage": "2", "knobs": ""}] * 19) is False
+    with pytest.raises(SystemExit, match="used its 20 trials"):
+        mt.check_stage_rules(a("2"), {}, [{"stage": "2", "knobs": ""}] * 20)
+    assert mt.check_stage_rules(a("2c"), v, [{"stage": "2c", "knobs": ""}] * 39) is True
+    with pytest.raises(SystemExit, match="used its 40 trials"):
+        mt.check_stage_rules(a("2c"), v, [{"stage": "2c", "knobs": ""}] * 40)
+    assert mt.check_stage_rules(a("3"), v, []) is True # no approval step: kept variants go on to Stage 3
+    assert mt.check_stage_rules(a("4"), v, []) is True
     rows = [{"stage": "3", "knobs": json.dumps({"moe_variant": n}, separators=(",", ":"))} for n in ("p", "q")]
     with pytest.raises(SystemExit, match="at most 2"):
         mt.check_stage_rules(a("3"), v, rows)
