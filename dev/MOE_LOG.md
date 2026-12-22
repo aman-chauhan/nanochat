@@ -11,7 +11,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 | Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`; the agent moves to it after Stage 1) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $52.29 after 30 trials, Stage 1 at 23 of 42 (15:37) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $74.93 after 43 trials, Stage 1 at 36 of 42 (20:34) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -999,6 +999,21 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Planned GPU runs, after Step 4a, each to be confirmed before it starts:**
   - Part A: the rounding check of the port against the bench stack, one depth-12 training trial and a depth-16 timing. About $3.50; stop and ask past $6.
   - Part B: `--part=partb` at depth 16 and at depth 24 with the training batch. About $11-13; stop and ask past $18.
+
+### 2026-12-22 20:34: Step 4a check 6, Stage 1 at 36 of 42
+
+- **Spend and pod time:** the runner's spend is $74.93 of $230 after 43 trials (7 in Stage 0, 36 in Stage 1; the 37th, `shared_lr_mult` 2.0, is running). Pod time since the first trial is 17.36 h ($76.22), 1.7% ahead of spend.
+- **Files and disk:** no STAGE_1.md or STOPPED.md yet. Disk is at 34% (126 of 373 GB). The watcher is running.
+- **Stage 1 results since check 5** (raw delta):
+  - hurt: `expert_init_scale` 0.2 (+0.000738), `shared_init_scale` 0.2 (+0.000605), `shared_lr_mult` 1.5 (+0.000876) and 0.5 (+0.002775), `expert_lr_mult` 0.5 (+0.006831);
+  - neutral: none;
+  - helped: none.
+- **Step-time guardrail failures:** two Stage 1 trials failed the base2 runner's 2% step-time guardrail: `shared_init_scale` 1.0 (1184 ms, raw -0.000229) and `moe_balance_coeff` 3e-3 (1174 ms). Base3 relaxes this cap to 10%.
+- **CPU contention from this session's tests:** the stack-port tests ran on CPU from about 16:45 to 20:33 (GPU hidden, lowest priority). Over that time, trials took 22.9-25.2 min against 22.5-22.7 min before, about 1-2.5 min and $0.10-0.18 extra each. Step times were 1154-1184 ms against 1147-1167 ms before.
+  - `shared_init_scale` 1.0 (1184 ms) ran in that window, so its guardrail failure may be partly this session's doing. Its step-time and equal-time verdicts are suspect.
+  - I stopped the remaining test run. No more CPU-heavy work runs while trials run.
+- **Branch not pushed:** `moe-tune` was not pushed, because HEAD is the transient trial commit `54fa091`. `origin/moe-tune` stays at `50815e2`.
+- **Next:** Stage 1 should end around 22:55.
 
 ## Speed study
 
