@@ -979,6 +979,27 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - mark out of scope in `INDEX.md` #6 (a learned vector adds parameters) and layer-0-dense (placement is set outside `moe.py`; 3.4% of total parameters; Step 3's MID8 and LAST8 lost to all-MoE by 0.006-0.007);
   - write `papers/STACK_IDEAS.md`, speed ideas for the stack from its code and the speed study, for a speed session after 4a (no code, no GPU).
 
+### 2026-12-22 20:35: Step 4 stack port and Part B code (CPU only; no GPU used)
+
+- **The user approved** Part B of the speed session (about $11-13, stop and ask past $18) and starting the port. GPU runs wait until Step 4a ends (one GPU job at a time).
+- **Branch `step4-stack`, `d5c9c34`:** merges `moe-speed` into the Step 4a base `f003824` and ports the stack into `moe.py` behind `--moe-fast`:
+  - **Merge:** the 5 conflicts resolved as the merge check predicted. The default path is now the exact dispatch (`Permute`), and the golden tests pass unchanged.
+  - **The port:** top-1 by argmax in `TopKRouter.select`; the router's logits from the shared expert's first matmul, via `route_logits` and `SharedExpert.act`; the fused combine. Kept variants carry over.
+  - **Port vs bench stack (CPU, eager):** exactly the bench stack's loss, gradients and routing, which is what session C checked on the GPU. It agrees with the default path up to rounding and keeps the tuning settings and seams.
+  - **Port vs bench stack (CPU, compiled):** same losses, but weights not bit-identical, because the compiler fuses the two layouts differently. Part A's GPU rounding check covers this.
+  - **Approved test fix:** `test_every_parameter_trains` forces SDPA and runs the optimizer eagerly. It passes on CPU without setuptools; the GPU-visible run waits for a free GPU.
+  - **Golden runs reset dynamo:** in one process with every other test, the recompile limit had pushed the optimizer to eager and failed 3 golden tests.
+  - **Tests:** 98 pass outside the speed-bench file, which is still running.
+- **Branch `step4-partb`, `c51c114`, on top:** the three bit-identical ideas from `STACK_IDEAS.md`, each opt-in:
+  - `--moe-count-sort`: dispatch by a one-hot cumsum, with no argsort and no histc;
+  - `--fused-grad`: the expert weight gradients go straight into an fp32 buffer that starts at -0.0;
+  - `--compile-mode=reduce-overhead`: CUDA graphs.
+  - `scripts/moe_speed_bench.py --part=partb` times dense, the bench stack, the port and each idea, with the weight cache compiled, and checks bit-identity to the port by deterministic training.
+  - **CPU:** count sort and fused grad bit-identical to the port, eager and compiled (bf16, with the fused buffers active); the part runs end to end at depth 2; 6 tests pass.
+- **Planned GPU runs, after Step 4a, each to be confirmed before it starts:**
+  - Part A: the rounding check of the port against the bench stack, one depth-12 training trial and a depth-16 timing. About $3.50; stop and ask past $6.
+  - Part B: `--part=partb` at depth 16 and at depth 24 with the training batch. About $11-13; stop and ask past $18.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.51 h, $24.20.
