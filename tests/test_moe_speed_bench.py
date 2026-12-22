@@ -214,6 +214,28 @@ def test_session_c_tags_and_micro_steps(monkeypatch):
         b.config("exact", depth=24, tokens_per_step=100000)
 
 
+def test_gqa_tags_and_training(tmp_path):
+    import scripts.moe_speed_bench as b
+    assert b.config_tag(b.config("stack", depth=24, kv_heads=4, tokens_per_step=524288, cache="compiled")) == "stack_d24_kv4_tok512k_cache-compiled"
+    assert b.config_tag(b.config("exact", depth=24, kv_heads=12)) == "exact_d24" # 12 = one per head: unchanged name
+    with pytest.raises(AssertionError):
+        b.config("exact", depth=24, kv_heads=5)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
+def test_gqa_reaches_the_model_and_trains(monkeypatch):
+    # The bench's depth 2 has a single head, so give it 2 heads here and use 1 key/value head
+    import scripts.moe_speed_bench as b
+    monkeypatch.setattr(b, "model_shape", lambda depth: dict(n_layer=2, n_embd=128, n_head=2))
+    c = b.config("stack", depth=2, kv_heads=1, cache="compiled")
+    assert c["kv_heads"] == 1
+    model, train_step = b.build_training(c)
+    attn = model.transformer.h[0].attn
+    assert attn.c_k.weight.shape[0] == attn.c_v.weight.shape[0] == 64 and attn.c_q.weight.shape[0] == 128
+    ms, loss = train_step(0)
+    assert torch.isfinite(loss)
+
+
 def test_select_candidates():
     import scripts.moe_speed_bench as b
     assert b.select_candidates("stack_cache-compiled") == [("stack", "compiled")]

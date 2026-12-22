@@ -92,6 +92,18 @@ New in the bench: `stack` = fused + top1max + router_shared. It always runs with
 3. **Depth 24 at the training batch** has no pass or fail. Report MoE / dense for BF16, and for MoE's better FP8 scope against dense with FP8 everywhere. Compare with the estimate made from B's breakdown before this session: about 1.23x for exact without the cache, about 1.18x with it (the stack was not estimated).
 4. **Micro-batch 16 at depth 24** has no pass or fail: report whether it fits (peak memory) and MoE / dense.
 
+## GQA probe for Step 4 (about 35 min, about $2.60; cap $5)
+
+Question: with fewer key/value heads (grouped-query attention), does the stack fit at micro-batch 16 at depth 24, and how much does GQA speed up dense and MoE? At micro-batch 16 the stack ran out of memory by little (77.2 GiB allocated, 196 MiB more asked). Fewer K/V heads shrink the K and V projections and their saved activations (about 3 GiB at 4 of 12 heads, by my estimate). Fitting would halve the micro-steps, and with them the gradient bookkeeping, MoE's largest overhead at depth 24. `base_train` hard-codes one K/V head per head, so using GQA in a study run would need a code change and a new pin; this probe uses the bench only (`--kv-heads`, new).
+
+| Order | Command (`python -m scripts.moe_speed_bench --part=stack-steps --depth=24 --tokens-per-step=524288 --short --reps=1 --no-profile ...`) | What it answers |
+|---|---|---|
+| G1 | `--kv-heads=4 --device-batch-size=16` | Does the stack fit at micro-batch 16 with 4 K/V heads? Peak memory and speed for dense and stack |
+| G2 | `--kv-heads=2 --device-batch-size=16` | The same with 2 K/V heads |
+| G3 | `--kv-heads=2` | Micro-batch 8: the speed effect of GQA on its own, against session C's full-head runs |
+
+No pass or fail: it informs the Step 4 design (GQA in both arms, and which micro-batch), which is the user's decision. GQA's effect on loss is not measured here.
+
 ## Status
 
 | Item | State |

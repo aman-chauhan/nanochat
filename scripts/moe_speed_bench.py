@@ -90,7 +90,7 @@ SEQ_LEN = {2: 256} # CPU tests; every GPU depth trains at 2048
 ACCUM = 8 # default micro-steps per optimizer step, as in the depth-16 study runs (524,288 tokens at depth 16)
 # Set from the command line (--device-batch-size, --tokens-per-step). Unlike session B's override, a non-default
 # value shows in the file names, so results at different batches never overwrite each other.
-OVERRIDES = {"device_batch_size": None, "tokens_per_step": None}
+OVERRIDES = {"device_batch_size": None, "tokens_per_step": None, "kv_heads": None}
 FP8_SCOPES = ("none", "all", "attention", "shared", "mlp", "lm_head")
 
 
@@ -101,7 +101,7 @@ def model_shape(depth):
 
 
 def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off", rep=0, device_batch_size=None,
-           deterministic=False, tokens_per_step=None):
+           deterministic=False, tokens_per_step=None, kv_heads=None):
     """One training configuration for a worker. fp8: "none", "all" (base_train --fp8), or a comma list of
     FP8_SCOPES to convert only those Linear layers. rep numbers repeat processes. tokens_per_step sets the
     micro-steps (accum); by default it is ACCUM micro-steps of the device batch."""
@@ -111,9 +111,12 @@ def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off"
     micro = dbs * SEQ_LEN.get(depth, 2048)
     tokens = tokens_per_step or OVERRIDES["tokens_per_step"] or ACCUM * micro
     assert tokens % micro == 0, f"tokens per step {tokens} is not a multiple of the micro-batch {micro}"
+    n_head = model_shape(depth)["n_head"]
+    kv = kv_heads or OVERRIDES["kv_heads"] or n_head # GQA: key/value heads; default = n_head, as base_train
+    assert n_head % kv == 0, f"{kv} key/value heads don't divide {n_head} heads"
     return dict(variant=variant, depth=depth, fp8=fp8, fp8_experts=fp8_experts, cache=cache, rep=rep,
                 device_batch_size=dbs, warmup=d["warmup"], timed=d["timed"], deterministic=deterministic,
-                accum=tokens // micro)
+                accum=tokens // micro, kv_heads=kv)
 
 
 def config_tag(c):
@@ -123,6 +126,8 @@ def config_tag(c):
         parts.append(f"d{c['depth']}")
     if c["device_batch_size"] != DEPTH_DEFAULTS[c["depth"]]["device_batch_size"]:
         parts.append(f"dbs{c['device_batch_size']}")
+    if c.get("kv_heads", model_shape(c["depth"])["n_head"]) != model_shape(c["depth"])["n_head"]:
+        parts.append(f"kv{c['kv_heads']}")
     if c.get("accum", ACCUM) != ACCUM:
         parts.append(f"tok{c['accum'] * c['device_batch_size'] * SEQ_LEN.get(c['depth'], 2048) // 1024}k")
     if c["fp8"] == "all":
@@ -800,7 +805,7 @@ def build_training(c):
         use(variant)
     shape = model_shape(c["depth"])
     gpt_config = GPTConfig(sequence_len=seq, vocab_size=tokenizer.get_vocab_size(), n_layer=shape["n_layer"],
-                           n_head=shape["n_head"], n_kv_head=shape["n_head"], n_embd=shape["n_embd"], **moe)
+                           n_head=shape["n_head"], n_kv_head=c.get("kv_heads", shape["n_head"]), n_embd=shape["n_embd"], **moe)
     with torch.device("meta"):
         orig_model = GPT(gpt_config)
     orig_model.to_empty(device=device)
@@ -1483,6 +1488,7 @@ def main():
                                       "stack-steps"], default="dispatch")
     p.add_argument("--device-batch-size", type=int, default=None, help="override the depth's default (e.g. after an out-of-memory error); shows in file names")
     p.add_argument("--tokens-per-step", type=int, default=None, help="tokens per optimizer step (sets the micro-steps); shows in file names")
+    p.add_argument("--kv-heads", type=int, default=None, help="GQA: key/value heads (default: one per head, as base_train); shows in file names")
     p.add_argument("--short", action="store_true", help="stack-steps: dense and stack only (BF16)")
     p.add_argument("--candidates", type=str, default=None, help="determinism: comma list of labels to test, e.g. stack_cache-compiled")
     p.add_argument("--smoke", action="store_true", help="tiny shapes on CPU: verify and layer timing only")
@@ -1505,7 +1511,7 @@ def main():
         return worker_step(json.loads(args.config), args.out_dir, not args.no_profile)
 
     os.makedirs(args.out_dir, exist_ok=True)
-    OVERRIDES.update(device_batch_size=args.device_batch_size, tokens_per_step=args.tokens_per_step)
+    OVERRIDES.update(device_batch_size=args.device_batch_size, tokens_per_step=args.tokens_per_step, kv_heads=args.kv_heads)
     if args.candidates:
         global DETERMINISM_CANDIDATES
         DETERMINISM_CANDIDATES = select_candidates(args.candidates)
