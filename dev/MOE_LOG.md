@@ -9,8 +9,8 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 | | |
 |---|---|
 | Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
-| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`; the agent moves to it after Stage 1) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
-| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only (2026-12-22, same $230 stop); 4b and 4c not yet priced |
+| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`; the agent moves to it after Stage 1) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
 | GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $52.29 after 30 trials, Stage 1 at 23 of 42 (15:37) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
@@ -147,11 +147,11 @@ Limits of the gate result:
 - [x] Speed session C (moe-speed, `bba54e2`): done 2026-12-21, $7.29. The stack qualifies (C1, C2); FP8 scope shared-only at depth 16, everywhere at depth 24; depth 24 at the training batch 1.164x (stack, BF16)
 - [ ] Step 4a: MoE tuning in `/workspace/nanochat-tune`, run by a second session (entry "Step 4 approved; Step 4a set up")
 - [x] Stage 2c draft: approved by the user with a $230 stop (2026-12-22); built and integrated as `50815e2`
-- [ ] Review of any Stage 2c variant the agent keeps, before Stage 3 runs it (approval file `run_records/step4a_approvals/stage2c_approved.txt`, by `moe.py` sha256)
+- [x] ~~Review of any Stage 2c variant before Stage 3~~: dropped 2026-12-22 by the user (no go-aheads); this session reviews kept variants as they come and reports them; adoption is decided after `FINAL.md`
 - [ ] Step 4b: 8-GPU setup check
 - [ ] Step 4c: the BF16 equal-time pair at speedrun length on 8 H100s
-- [ ] `tests/test_moe_tune.py`: the golden checksums were recorded on another machine; the 3 golden tests fail on the pod although the code matches the pin here
-- [ ] User's decision on adopting the stack (fused + top1max + router_shared + compiled weight cache), or any of its parts (a new pin would be needed)
+- [x] `tests/test_moe_tune.py` golden checksums re-recorded on the pod in `50815e2` (997dc75 gives the same values here)
+- [x] Stack adoption: **adopted for Step 4** (user, 2026-12-22), merged after Step 4a ends, with the kept variants; new Step 4 pin, rounding check and a depth-16 timing first, then 4b. Its top1max, router_shared and fused dispatch exist only in `scripts/moe_speed_bench.py` and must be ported into `moe.py`'s protected blocks
 - [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin). On `997dc75` it has 4 cases, all failing on the pod for the same reason; all 22 tests in `tests/test_step0.py` pass with the GPU hidden and setuptools added for the run
 - [ ] Exact resume: save the packing buffer in checkpoints (after the study)
 - [x] Section 9's wording in the proposal: back to "beyond normal rounding" (see Corrections)
@@ -951,6 +951,33 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Still one helping setting:** `router_logit_scale` 0.5. Of 23 screens, 1 helps, 11 neutral (one of them a step-time guardrail FAIL), 11 hurt. The pin's balancing looks close to its best; the router prefers smaller logits.
 - **Paper reading:** 9 files in `run_records/tune/papers/`.
 - **Disk** 126 of 373 GB (34%). Watcher running. `moe-tune` not pushed: HEAD is a trial commit.
+
+### 2026-12-22 17:45: Step 4a, equal-time keep rule and seams for the speed stack (approved)
+
+- **The user approved:** (1) decisions from Stage 2 on use the equal-time delta; (2) the speed stack is adopted for Step 4 and merged after Step 4a, so it must merge cleanly with whatever 2c keeps; (3) wider reading in Stage 1, plus speed ideas for the stack. Same $230 stop.
+- **Why:** trials run a fixed 840 steps, but Step 4 compares at equal time. From Stage 0 (MoE half 0.900037, full 0.852741), 1% of step time is worth about 0.0007 of val_bpb, more than the 0.0005 threshold. Step time is precise: the three half baselines ran 1,147.1-1,148.5 ms. The 1,127-1,174 ms spread across Stage 1 comes from the settings, through routing balance and the experts' matmuls. **Correction to check 4:** that spread is not run-to-run variation.
+- **Commit `f003824` on `moe-tune-2c`, tag `step4a-2c-base3`, both pushed:**
+  - Equal-time delta = delta + k x ln(step_ms / baseline step_ms). k = 0.0682 at depth 12 (Stage 0 half vs full) and 0.0355 at depth 16 (M1 vs M4b). Approximate: the local slope falls with length.
+  - The step-time guardrail becomes a 10% cap. `--report` lists both deltas and reclassifies Stage 1 by the equal-time delta. Stage 4: `vs_M1_equal_time` against M1's 2,043.65 ms per step.
+  - Stage 2 opens with one check of the new code (`s0_moe_half_base3`, `{}`): within the threshold and 0.5% of the baseline's step time, or `STOPPED.md`.
+  - `moe.py` refactor, behaviour unchanged (golden tests): seams for variants (`scores_from_logits`, `route_logits`, `ExpertGroup.act`, `SharedExpert.act`, `MoE.observe`, `MoE.mix`, plus `prenorm` and `init_variant`) around 6 protected blocks, the code the stack replaces (`Linear`, `TopKRouter.select`, `run_experts_*`, `ExpertGroup.forward`, `SharedExpert.forward`, the dispatch block). The code gate refuses any edit inside a protected block.
+  - Tests: 22 pass on CPU (new: equal-time delta, protected blocks).
+- **Stage 1 by the equal-time delta** (preview on the live results): 5 settings help.
+
+  | Setting | Equal-time | Equal steps | Step ms |
+  |---|---|---|---|
+  | `router_init_scale` 0.5 | -0.001692 | -0.000479 | 1,127.4 |
+  | `moe_routed_scale` 4.0 | -0.001645 | -0.001631 | 1,147.4 |
+  | `router_init_scale` 0.1 | -0.001119 | -0.000471 | 1,136.8 |
+  | `router_logit_scale` 0.5 | -0.001078 | -0.000504 | 1,138.0 |
+  | `moe_routed_scale` 2.0 | -0.000717 | -0.001259 | 1,156.8 |
+
+  Four more go from neutral to hurts, among them `moe_balance_rule` proportional (+0.000624) and `moe_aux_coeff` 1e-3 (+0.001095).
+- **Merge check** (`git merge-tree`, nothing checked out): merging `moe-speed` into `f003824` conflicts only in `moe.py`, in 5 places. Three are inside protected blocks, which the stack replaces anyway. Two are adjacent insertions outside them (the variant registry next to the stack's import, `relu2` next to `Permute`); keep both sides. `gpt.py` and `base_train.py` merge automatically. The stack's top1max, router_shared and fused dispatch exist only in the bench script: porting them uses `route_logits`, `select` and `SharedExpert.act`, so kept variants carry over.
+- **Agent told by tmux message:** reset to `step4a-2c-base3` (not base2) after `STAGE_1.md`, re-read `program.md`, go on without waiting. It was also asked to:
+  - extend reading in Stage 1 to MoE init, weight-free activations and norms, and dead experts with sigmoid top-1 routing;
+  - mark out of scope in `INDEX.md` #6 (a learned vector adds parameters) and layer-0-dense (placement is set outside `moe.py`; 3.4% of total parameters; Step 3's MID8 and LAST8 lost to all-MoE by 0.006-0.007);
+  - write `papers/STACK_IDEAS.md`, speed ideas for the stack from its code and the speed study, for a speed session after 4a (no code, no GPU).
 
 ## Speed study
 
