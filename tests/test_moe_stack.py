@@ -51,6 +51,16 @@ def test_port_agrees_with_the_default_path():
         assert torch.allclose(pin[1][k], fast[1][k], rtol=1e-4, atol=1e-6), k
 
 
+def test_port_without_router_shared_is_the_default_path():
+    # --moe-no-router-shared: top-1 by argmax and the fused combine only, which should round exactly as the pin
+    # (eager, CPU; the GPU check is the bench's determinism part, candidate port-exact_cache-compiled)
+    pin, fast = run(tiny()), run(tiny(moe_fast=True, moe_router_shared=False))
+    assert all(torch.equal(a, b) for a, b in zip(pin[2], fast[2]))
+    assert torch.equal(pin[0], fast[0])
+    for k in pin[1]:
+        assert torch.equal(pin[1][k], fast[1][k]), k
+
+
 def test_port_keeps_the_tuning_settings_and_seams(monkeypatch):
     # routed_scale, the sequence balance loss and the seams act on the fast path as on the default path
     kw = dict(moe_routed_scale=2.0, moe_aux_coeff=1e-3, moe_router_logit_scale=0.5)

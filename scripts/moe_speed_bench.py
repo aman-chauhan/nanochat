@@ -807,8 +807,9 @@ def build_training(c):
     tokenizer = get_tokenizer()
     variant, cache, device_batch_size = c["variant"], c["cache"], c["device_batch_size"]
     moe = {} if variant == "dense" else dict(num_experts=8, top_k=1)
-    if variant == "port": # Step 4: the stack as ported into moe.py (--moe-fast), with the Part B options
-        moe.update(moe_fast=True, moe_count_sort=c.get("count_sort", False))
+    if variant in ("port", "port-exact"): # Step 4: the stack as ported into moe.py (--moe-fast), with the Part B options;
+        # port-exact leaves out router_shared (--moe-no-router-shared), the one part that rounds differently
+        moe.update(moe_fast=True, moe_count_sort=c.get("count_sort", False), moe_router_shared=variant == "port")
         use("exact") # the classes as they are, no bench patches
     elif variant != "dense":
         use(variant)
@@ -1049,7 +1050,7 @@ ADOPT_SAVING = 0.01 # C1 timing: a change must save at least 1% of the pinned st
 # run_records/tune/papers/STACK_IDEAS.md that keep outputs bit-identical: counting sort, fused cast-and-accumulate
 # of the expert weight gradients, CUDA graphs. Timing against the port, and bit-identity by deterministic training.
 
-PARTB_ITEMS = (("dense", {}), ("stack", {}), ("port", {}), ("port", dict(count_sort=True)), ("port", dict(fused_grad=True)),
+PARTB_ITEMS = (("dense", {}), ("stack", {}), ("port", {}), ("port-exact", {}), ("port", dict(count_sort=True)), ("port", dict(fused_grad=True)),
                ("port", dict(compile_mode="reduce-overhead")), ("port", dict(count_sort=True, fused_grad=True)))
 
 
@@ -1085,7 +1086,7 @@ def run_partb_part(args, sh):
             print(f"  {name:<34}failed: {r['failed']}")
             continue
         ratio = "" if v == "dense" or failed(dense) else f"{r['ms_per_step'] / dense['ms_per_step']:.4f}x"
-        vs = v == "port" and kw and not failed(port)
+        vs = v not in ("dense", "stack") and (v, kw) != ("port", {}) and not failed(port)
         saving = port["ms_per_step"] - r["ms_per_step"] if vs else 0.0
         verdict = "" if not vs else ("PASS" if saving - max(port["spread"], r["spread"]) >= ADOPT_SAVING * port["ms_per_step"] else "not met")
         ident = rep["identical"].get(name, {})
@@ -1412,7 +1413,7 @@ def run_stack_steps_part(args, sh):
 DIVERGENCE_FACTOR = 2.0 # fast path: a change may diverge from the pinned code by at most 2x the pinned code's own divergence
 FAST_PATH_STEPS = 50
 DETERMINISM_CANDIDATES = [("exact", "off"), ("fused", "off"), ("exact", "compiled")] + [(v, "off") for v in CANDIDATES] \
-    + [("stack", "compiled"), ("port", "compiled")] # port: the stack as ported into moe.py (--moe-fast)
+    + [("stack", "compiled"), ("port", "compiled"), ("port-exact", "compiled")] # port: the stack as ported into moe.py (--moe-fast)
 
 
 def candidate_label(v, cache):

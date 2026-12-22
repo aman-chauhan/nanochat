@@ -55,6 +55,7 @@ class GPTConfig:
     moe_variant: str = ""                 # Step 4a Stage 2c: a code variant registered in nanochat/moe.py VARIANTS ("" = the pin's code path)
     moe_variant_args: str = "{}"          # JSON object of that variant's arguments
     moe_count_sort: bool = False          # Step 4 speed (Part B): counting sort instead of argsort + histc for dispatch
+    moe_router_shared: bool = True        # with moe_fast: router logits from the shared expert's first matmul, the stack's one change that rounds differently; False keeps the separate router matmul
     moe_fast: bool = False                # Step 4 speed stack: fused combine, top-1 by argmax, router logits in the shared expert's matmul (BF16)
 
     def is_moe_layer(self, layer_idx):

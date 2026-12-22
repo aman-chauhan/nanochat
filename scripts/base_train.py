@@ -93,6 +93,7 @@ parser.add_argument("--expert-wd-mult", type=float, default=1.0, help="MoE: rout
 parser.add_argument("--expert-momentum-scale", type=float, default=1.0, help="MoE: routed experts' Muon momentum is 1 - (1 - scheduled momentum) * this")
 parser.add_argument("--moe-variant", type=str, default="", help="MoE: Step 4a Stage 2c code variant, registered in nanochat/moe.py VARIANTS ('' = the pin's code path)")
 parser.add_argument("--moe-variant-args", type=str, default="{}", help="MoE: JSON object of the variant's arguments")
+parser.add_argument("--moe-no-router-shared", action="store_true", help="with --moe-fast: keep the router's own matmul instead of merging it into the shared expert's (the stack's one change that rounds differently)")
 parser.add_argument("--moe-count-sort", action="store_true", help="MoE: dispatch by counting sort (one-hot cumsum) instead of argsort + histc. Bit-identical")
 parser.add_argument("--moe-fast", action="store_true", help="MoE: the Step 4 speed stack (fused combine, top-1 by argmax, router logits in the shared expert's matmul). Same model; outputs equal up to rounding. See nanochat/moe.py")
 parser.add_argument("--moe-diag-out", type=str, default="", help="MoE: write diagnostics (probe at each eval, gradients, final) to this JSONL file ('' = off)")
@@ -120,7 +121,7 @@ assert args.moe_last_n == -1 or args.num_experts > 0, "--moe-last-n needs --num-
 MOE_ONLY_DEFAULTS = dict(router_beta1=0.8, router_beta2=0.96, router_score="sigmoid", router_logit_scale=1.0, router_init_scale=1.0,
                          moe_routed_scale=1.0, expert_init_scale=0.4, shared_init_scale=0.4, moe_aux_coeff=0.0, moe_balance_rule="sign",
                          moe_balance_final_frac=1.0, expert_lr_mult=1.0, shared_lr_mult=1.0, expert_wd_mult=1.0, expert_momentum_scale=1.0,
-                         moe_variant="", moe_variant_args="{}", moe_fast=False, moe_count_sort=False)
+                         moe_variant="", moe_variant_args="{}", moe_fast=False, moe_count_sort=False, moe_no_router_shared=False)
 if args.num_experts == 0:
     changed = [k for k, v in MOE_ONLY_DEFAULTS.items() if getattr(args, k) != v]
     assert not changed, f"MoE-only settings changed for a dense model: {changed}"
@@ -194,7 +195,7 @@ def build_model_meta(depth):
         moe_router_score=args.router_score, moe_router_logit_scale=args.router_logit_scale, moe_router_init_scale=args.router_init_scale,
         moe_routed_scale=args.moe_routed_scale, moe_expert_init_scale=args.expert_init_scale,
         moe_shared_init_scale=args.shared_init_scale, moe_aux_coeff=args.moe_aux_coeff,
-        moe_variant=args.moe_variant, moe_variant_args=args.moe_variant_args, moe_fast=args.moe_fast, moe_count_sort=args.moe_count_sort,
+        moe_variant=args.moe_variant, moe_variant_args=args.moe_variant_args, moe_fast=args.moe_fast, moe_count_sort=args.moe_count_sort, moe_router_shared=not args.moe_no_router_shared,
     )
     with torch.device("meta"):
         model_meta = GPT(config)

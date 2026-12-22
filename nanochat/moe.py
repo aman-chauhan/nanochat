@@ -334,6 +334,7 @@ class MoE(nn.Module):
         for m in (self.router, self.experts, self.shared_expert):
             m.variant, m.variant_args = self.variant, self.variant_args
         self.count_sort = self.router.count_sort = config.moe_count_sort
+        self.router_shared = config.moe_router_shared
         self.fast = self.router.fast = config.moe_fast # Step 4 speed stack (branch moe-speed, session C), see forward()
 
     def prenorm(self, x):
@@ -363,7 +364,7 @@ class MoE(nn.Module):
         use_aux = self.aux_coeff > 0 and self.training
         # >>> protected: MoE dispatch (route, permute, experts, combine; the speed stack replaces this block)
         shared_output = None
-        if self.fast and not _is_fp8(self.shared_expert.w_up):
+        if self.fast and self.router_shared and not _is_fp8(self.shared_expert.w_up):
             # Speed stack (router_shared): the router's E logits come out of the shared expert's first matmul. Both
             # read x_flat, so one GEMM of width hidden + E replaces two (and one for the input gradient). BF16 only.
             se, r = self.shared_expert, self.router
