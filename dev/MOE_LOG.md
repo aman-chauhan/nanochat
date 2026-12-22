@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | Step 3 closed ($70.68). Speed session C done (23:37 UTC, 2026-12-21). LAST8 layer-15 token check done (23:40). **GPU idle, nothing queued** |
+| Current step | Step 3 closed ($70.68). Speed session C and the GQA probe for Step 4 done (00:56 UTC, 2026-12-22). **GPU idle, nothing queued** |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03) |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.19 ($22.79; session C 1.66, $7.29). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -793,7 +793,7 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 
 ## Speed study
 
-Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.19 h, $22.79.
+Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.51 h, $24.20.
 
 **Rule.** Reject any change that alters model outputs beyond normal rounding (Section 9). Bit-identity is sufficient but not required. Any change to code that dense also runs applies to dense too, and needs a new pin before Step 3.
 
@@ -919,6 +919,26 @@ Branch `moe-speed` at `bba54e2`; the local branch was 2 commits behind origin wi
 
 - Depth 16: dense 1,711.5 ms, stack 1,895.7, so +184.2 (exact was +238.5 in B). The breakdown script files part of the stack's merged router and shared-expert matmul under attention projections (+145.3 against dense; shared expert 142.8 against exact's 282.3 in B), so those are best read together: attention, routed and shared matmuls 909.6 ms against dense's attention and MLP 847.9, +61.7. Then RMSNorm +42.2, optimizer +38.5, idle inside phases +17.8, expert gradient accumulation +15.2, dispatch and combine +12.5, sort and count +11.1, dtype casts +7.7.
 - Depth 24 at the training batch: dense 4,981.6 ms, stack 5,786.7, so +805.1. Matmuls (attention, routed, shared against dense's attention and MLP) +203.5. Then **expert gradient accumulation +223.1**, optimizer +158.1, RMSNorm +107.1, pure dtype casts +101.9, idle inside phases +81.4, sort and count +67.4, dispatch and combine +29.8. The optimizer's extra cost is about the same per step as in B (+151 ms) but is now 2.7% of the step, not 9%.
+
+### GQA probe for Step 4 (2026-12-22, 00:36:49 to 00:56:05)
+
+Plan "GQA probe for Step 4" in `dev/MOE_SPEED_PLAN.md`, approved by the user (about $2.60, cap $5). Branch `moe-speed` at `161e525` (local pointed at `origin/moe-speed`; it adds `--kv-heads` to the bench only). GPU idle before, nothing else running. Three commands in order, all exit 0, no failed item. 19.3 min, 0.32 h, $1.41. Afterwards back on `small-scale-moe`, pin check against `997dc75` clean. Log `run_records/logs/speed_GQA.log`.
+
+Depth 24, 524,288 tokens per step, stack with the compiled cache, BF16. One process each, short, no profile, so there is no spread; session C's micro-batch-8 figures are means of 2 processes.
+
+| Key/value heads (of 12) | Micro-batch | Dense ms (peak) | Stack ms (peak) | Stack / dense |
+|---|---|---|---|---|
+| 12 (session C) | 8 | 5,180.3 (36.8 GiB) | 6,031.0 (60.0 GiB) | 1.164x |
+| 12 (session C) | 16 | 5,017.3 (58.8 GiB) | out of memory | - |
+| 4 | 16 | 4,569.3 (49.6 GiB) | 5,139.2 (75.1 GiB) | 1.125x |
+| 2 | 16 | 4,399.2 (47.2 GiB) | 4,990.3 (72.7 GiB) | 1.134x |
+| 2 | 8 | 4,555.9 (28.5 GiB) | 5,421.6 (51.7 GiB) | 1.190x |
+
+- **The stack fits at micro-batch 16 with 4 key/value heads (75.1 GiB of 79.2) and with 2 (72.7 GiB).** With 4 heads about 4 GiB is left.
+- GQA alone, micro-batch 8, 2 heads against 12: dense -12.1%, stack -10.1%; MoE / dense rises from 1.164x to 1.190x.
+- Micro-batch 16 with 2 heads against 8 with 2 heads: dense -3.4%, stack -8.0%. Halving the micro-steps helps MoE more, as the plan expected.
+- Against session C's full-head stack at micro-batch 8 (6,031.0 ms): 4 heads at micro-batch 16 is 14.8% faster, 2 heads 17.3%.
+- GQA's effect on loss is not measured. Using it in a study run would need a code change in `base_train` and a new pin; that is the user's decision for Step 4.
 
 ## Corrections
 
