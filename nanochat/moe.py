@@ -124,6 +124,7 @@ class TopKRouter(nn.Module):
         self.logit_scale = logit_scale
         # Load balancing state (persistent buffers => saved in checkpoints)
         self.fast = False # set by MoE: the speed stack's top-1 selection
+        self.count_sort = False # set by MoE: counts from a one-hot instead of histc
         self.register_buffer("expert_bias", torch.zeros(num_experts))
         self.register_buffer("tokens_per_expert_counter", torch.zeros(num_experts))
 
@@ -164,10 +165,13 @@ class TopKRouter(nn.Module):
         selected_experts = self.select(biased_scores)  # (T, K)
         top_scores = scores.gather(dim=-1, index=selected_experts)  # (T, K)
         # Histogram of assignments, stays on GPU (no CPU sync); sums to T*K
-        num_tokens_per_expert = torch.histc(
-            selected_experts.float().view(-1),
-            bins=self.num_experts, min=0, max=self.num_experts,
-        )
+        if self.count_sort: # exact integer counts from a one-hot, no histc (histc has no deterministic version)
+            num_tokens_per_expert = F.one_hot(selected_experts.view(-1), self.num_experts).sum(dim=0).float()
+        else:
+            num_tokens_per_expert = torch.histc(
+                selected_experts.float().view(-1),
+                bins=self.num_experts, min=0, max=self.num_experts,
+            )
         # Accumulate token counts for the balancing update (training only, so
         # that val/inference forwards don't contaminate the balancing signal)
         if self.training:
@@ -329,6 +333,7 @@ class MoE(nn.Module):
         self.variant, self.variant_args = check_variant(config.moe_variant, config.moe_variant_args)
         for m in (self.router, self.experts, self.shared_expert):
             m.variant, m.variant_args = self.variant, self.variant_args
+        self.count_sort = self.router.count_sort = config.moe_count_sort
         self.fast = self.router.fast = config.moe_fast # Step 4 speed stack (branch moe-speed, session C), see forward()
 
     def prenorm(self, x):
@@ -375,9 +380,20 @@ class MoE(nn.Module):
         # expert's tokens form one contiguous block for grouped_mm.
         # stable=True keeps original token order within each expert's block.
         # The flat index enumerates (token 0 slot 0), (token 0 slot 1), (token 1 slot 0), ...
-        order = torch.argsort(selected_experts.view(-1), stable=True)                 # (T*K,)
-        inverse = torch.empty_like(order)
-        inverse[order] = torch.arange(order.numel(), device=order.device)             # (T*K,)
+        if self.count_sort:
+            # Counting sort: each assignment's row in expert order is its expert's start plus its rank among that
+            # expert's assignments in flat order, which is exactly the stable argsort's permutation
+            flat = selected_experts.view(-1)
+            onehot = F.one_hot(flat, self.router.num_experts)                          # (T*K, E)
+            rank = (onehot.cumsum(dim=0) * onehot).sum(dim=1) - 1                        # (T*K,)
+            counts = num_tokens_per_expert.long()
+            inverse = (counts.cumsum(dim=0) - counts)[flat] + rank                       # (T*K,)
+            order = torch.empty_like(inverse)
+            order[inverse] = torch.arange(inverse.numel(), device=inverse.device)       # (T*K,)
+        else:
+            order = torch.argsort(selected_experts.view(-1), stable=True)                 # (T*K,)
+            inverse = torch.empty_like(order)
+            inverse[order] = torch.arange(order.numel(), device=order.device)             # (T*K,)
         scores_sorted = Permute.apply(top_scores.view(-1), order, inverse)            # (T*K,)
         if self.routed_scale != 1.0:
             scores_sorted = scores_sorted * self.routed_scale

@@ -37,6 +37,7 @@ import torch
 import torch.nn as nn
 
 SUFFIX = "_cached"
+MAIN_GRAD = "_main_grad"
 
 
 class CachedCast(torch.autograd.Function):
@@ -53,12 +54,33 @@ class CachedCast(torch.autograd.Function):
         return grad.to(ctx.weight_dtype), None
 
 
+class CachedCastAccum(torch.autograd.Function):
+    """CachedCast whose backward adds the incoming gradient straight into the weight's fp32 main-grad buffer, one
+    kernel (read 2 + 4 bytes, write 4), instead of returning an fp32 copy that autograd then adds into .grad (cast:
+    read 2, write 4; add: read 8, write 4). Bit-identical: bf16 -> fp32 is exact, and the buffer starts each step at
+    -0.0, the additive identity, so it holds the same fp32 sum in the same order. The optimizer reads it as p.grad
+    (attach_main_grads). Opt-in, routed experts only: enable(model, fused_grad=True)."""
+    @staticmethod
+    def forward(ctx, weight, cached, main_grad):
+        ctx.save_for_backward(main_grad)
+        return cached
+
+    @staticmethod
+    def backward(ctx, grad):
+        main_grad, = ctx.saved_tensors
+        main_grad.add_(grad)
+        return None, None, None
+
+
 def cast(module, name, dtype):
     """getattr(module, name).to(dtype), served from the cache when the cache holds that dtype.
     With no cache (the default) this is exactly the uncached cast."""
     weight = getattr(module, name)
     cached = getattr(module, name + SUFFIX, None)
     if cached is not None and cached.dtype == dtype:
+        main_grad = getattr(module, name + MAIN_GRAD, None)
+        if main_grad is not None and weight.requires_grad and torch.is_grad_enabled():
+            return CachedCastAccum.apply(weight, cached, main_grad)
         return CachedCast.apply(weight, cached)
     return weight.to(dtype=dtype)
 
@@ -104,7 +126,7 @@ def _refresh(cast_src, cast_dst, fp8_src, fp8_dst, fp8_inv_dst, fp8_t_dst, rows_
         t_dst.copy_(w_fp8.t()) # t_dst.t() is _to_col_major(w_fp8): same values, same strides
 
 
-def enable(model, compile_refresh=False):
+def enable(model, compile_refresh=False, fused_grad=False):
     """Allocate the cache buffers on `model` (the uncompiled module) and fill them.
     Call after FP8 conversion and before the first forward. Returns (tensors cached, bytes)."""
     if hasattr(model, "_weight_cache"):
@@ -118,6 +140,9 @@ def enable(model, compile_refresh=False):
             buf = torch.empty_like(weight, dtype=dtype, memory_format=torch.contiguous_format)
             module.register_buffer(name + SUFFIX, buf, persistent=False)
             lists["cast_src"].append(weight); lists["cast_dst"].append(buf)
+            if fused_grad and getattr(module, "CAST_TO_BF16_ON_CUDA", False): # the routed experts
+                module.register_buffer(name + MAIN_GRAD, torch.full_like(weight, -0.0), persistent=False)
+                model._main_grads = getattr(model, "_main_grads", []) + [(weight, getattr(module, name + MAIN_GRAD))]
             nbytes += buf.numel() * buf.element_size()
         elif kind == "rows":
             e, n, k = weight.shape
@@ -154,8 +179,25 @@ def refresh(model):
 
 
 def refresh_after_each_step(optimizer, model):
-    """Refresh the cache after every optimizer.step(). Returns the hook handle."""
+    """Refresh the cache after every optimizer.step(). Returns the hook handle. With fused_grad, the main-grad
+    buffers also become the weights' .grad before each step and are reset to -0.0 after it."""
+    if getattr(model, "_main_grads", None):
+        optimizer.register_step_pre_hook(lambda opt, args, kwargs: attach_main_grads(model))
+        optimizer.register_step_post_hook(lambda opt, args, kwargs: reset_main_grads(model))
     return optimizer.register_step_post_hook(lambda opt, args, kwargs: refresh(model))
+
+
+def attach_main_grads(model):
+    for weight, main_grad in model._main_grads:
+        assert weight.grad is None, "fused_grad: autograd also produced a gradient for a fused weight"
+        weight.grad = main_grad
+
+
+@torch.no_grad()
+def reset_main_grads(model):
+    for weight, main_grad in model._main_grads:
+        main_grad.fill_(-0.0)
+        weight.grad = None # zero_grad(set_to_none=True) would too; the buffer itself is kept
 
 
 @torch.no_grad()

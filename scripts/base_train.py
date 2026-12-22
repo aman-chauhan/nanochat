@@ -48,6 +48,8 @@ parser.add_argument("--data-seed", type=int, default=-1, help="shuffle the order
 # FP8 training
 parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU and torchao)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
+parser.add_argument("--fused-grad", action="store_true", help="with --cache-weights: routed experts' weight gradients go straight into an fp32 buffer (one kernel per micro-step instead of a cast and an add). Bit-identical. See nanochat/weight_cache.py")
+parser.add_argument("--compile-mode", type=str, default="default", choices=["default", "reduce-overhead"], help="torch.compile mode for the model; reduce-overhead uses CUDA graphs")
 parser.add_argument("--cache-weights", type=str, default="off", choices=["off", "eager", "compiled"], help="convert weights (bf16 casts, FP8 quantization) once per optimizer step instead of every micro-step. Bit-identical when the refresh is compiled like the model; eager refresh is BF16-only. See nanochat/weight_cache.py")
 # Model architecture
 parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
@@ -91,6 +93,7 @@ parser.add_argument("--expert-wd-mult", type=float, default=1.0, help="MoE: rout
 parser.add_argument("--expert-momentum-scale", type=float, default=1.0, help="MoE: routed experts' Muon momentum is 1 - (1 - scheduled momentum) * this")
 parser.add_argument("--moe-variant", type=str, default="", help="MoE: Step 4a Stage 2c code variant, registered in nanochat/moe.py VARIANTS ('' = the pin's code path)")
 parser.add_argument("--moe-variant-args", type=str, default="{}", help="MoE: JSON object of the variant's arguments")
+parser.add_argument("--moe-count-sort", action="store_true", help="MoE: dispatch by counting sort (one-hot cumsum) instead of argsort + histc. Bit-identical")
 parser.add_argument("--moe-fast", action="store_true", help="MoE: the Step 4 speed stack (fused combine, top-1 by argmax, router logits in the shared expert's matmul). Same model; outputs equal up to rounding. See nanochat/moe.py")
 parser.add_argument("--moe-diag-out", type=str, default="", help="MoE: write diagnostics (probe at each eval, gradients, final) to this JSONL file ('' = off)")
 parser.add_argument("--moe-diag-grad-every", type=int, default=100, help="MoE: gradient and update diagnostics every N steps")
@@ -117,7 +120,7 @@ assert args.moe_last_n == -1 or args.num_experts > 0, "--moe-last-n needs --num-
 MOE_ONLY_DEFAULTS = dict(router_beta1=0.8, router_beta2=0.96, router_score="sigmoid", router_logit_scale=1.0, router_init_scale=1.0,
                          moe_routed_scale=1.0, expert_init_scale=0.4, shared_init_scale=0.4, moe_aux_coeff=0.0, moe_balance_rule="sign",
                          moe_balance_final_frac=1.0, expert_lr_mult=1.0, shared_lr_mult=1.0, expert_wd_mult=1.0, expert_momentum_scale=1.0,
-                         moe_variant="", moe_variant_args="{}", moe_fast=False)
+                         moe_variant="", moe_variant_args="{}", moe_fast=False, moe_count_sort=False)
 if args.num_experts == 0:
     changed = [k for k, v in MOE_ONLY_DEFAULTS.items() if getattr(args, k) != v]
     assert not changed, f"MoE-only settings changed for a dense model: {changed}"
@@ -191,7 +194,7 @@ def build_model_meta(depth):
         moe_router_score=args.router_score, moe_router_logit_scale=args.router_logit_scale, moe_router_init_scale=args.router_init_scale,
         moe_routed_scale=args.moe_routed_scale, moe_expert_init_scale=args.expert_init_scale,
         moe_shared_init_scale=args.shared_init_scale, moe_aux_coeff=args.moe_aux_coeff,
-        moe_variant=args.moe_variant, moe_variant_args=args.moe_variant_args, moe_fast=args.moe_fast,
+        moe_variant=args.moe_variant, moe_variant_args=args.moe_variant_args, moe_fast=args.moe_fast, moe_count_sort=args.moe_count_sort,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -301,7 +304,7 @@ def disable_fp8(model):
 # Once-per-step weight conversions (after FP8 conversion, so the FP8 weights are cached as FP8)
 if args.cache_weights != "off":
     from nanochat import weight_cache
-    num_cached, cache_bytes = weight_cache.enable(model, compile_refresh=args.cache_weights == "compiled")
+    num_cached, cache_bytes = weight_cache.enable(model, compile_refresh=args.cache_weights == "compiled", fused_grad=args.fused_grad)
     print0(f"Weight cache ({args.cache_weights} refresh): {num_cached} weights, {cache_bytes / 2**30:.2f} GiB")
 
 # -----------------------------------------------------------------------------
@@ -314,7 +317,8 @@ torch._dynamo.config.capture_scalar_outputs = True
 # The Muon step compiles once per distinct matrix shape. Partial MoE (--moe-last-n, --moe-layers) has 8 shapes, exactly
 # PyTorch's default limit, and exceeding it is an error. Leave some headroom.
 torch._dynamo.config.recompile_limit = 16
-model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
+assert not args.fused_grad or args.cache_weights != "off", "--fused-grad needs --cache-weights"
+model = torch.compile(model, dynamic=False, mode=None if args.compile_mode == "default" else args.compile_mode) # the inputs to model will never change shape so dynamic=False is safe
 
 # -----------------------------------------------------------------------------
 # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.
@@ -598,8 +602,10 @@ while True:
     synchronize()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
+        if args.compile_mode == "reduce-overhead":
+            torch.compiler.cudagraph_mark_step_begin() # each micro-step is a new graph replay
         loss = model(x, y)
-        train_loss = loss.detach() # for logging
+        train_loss = loss.detach() if args.compile_mode == "default" else loss.detach().clone() # for logging (a CUDA graph reuses its output buffer)
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
             scaler.scale(loss).backward()

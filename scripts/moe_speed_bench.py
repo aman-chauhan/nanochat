@@ -101,7 +101,7 @@ def model_shape(depth):
 
 
 def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off", rep=0, device_batch_size=None,
-           deterministic=False, tokens_per_step=None, kv_heads=None):
+           deterministic=False, tokens_per_step=None, kv_heads=None, count_sort=False, fused_grad=False, compile_mode="default"):
     """One training configuration for a worker. fp8: "none", "all" (base_train --fp8), or a comma list of
     FP8_SCOPES to convert only those Linear layers. rep numbers repeat processes. tokens_per_step sets the
     micro-steps (accum); by default it is ACCUM micro-steps of the device batch."""
@@ -116,7 +116,7 @@ def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off"
     assert n_head % kv == 0, f"{kv} key/value heads don't divide {n_head} heads"
     return dict(variant=variant, depth=depth, fp8=fp8, fp8_experts=fp8_experts, cache=cache, rep=rep,
                 device_batch_size=dbs, warmup=d["warmup"], timed=d["timed"], deterministic=deterministic,
-                accum=tokens // micro, kv_heads=kv)
+                accum=tokens // micro, kv_heads=kv, count_sort=count_sort, fused_grad=fused_grad, compile_mode=compile_mode)
 
 
 def config_tag(c):
@@ -138,6 +138,12 @@ def config_tag(c):
         parts.append("fp8x")
     if c["cache"] != "off":
         parts.append(f"cache-{c['cache']}")
+    if c.get("count_sort"):
+        parts.append("count")
+    if c.get("fused_grad"):
+        parts.append("fgrad")
+    if c.get("compile_mode", "default") != "default":
+        parts.append("cg")
     if c.get("deterministic"):
         parts.append("det")
     if c["rep"]:
@@ -801,7 +807,10 @@ def build_training(c):
     tokenizer = get_tokenizer()
     variant, cache, device_batch_size = c["variant"], c["cache"], c["device_batch_size"]
     moe = {} if variant == "dense" else dict(num_experts=8, top_k=1)
-    if variant != "dense":
+    if variant == "port": # Step 4: the stack as ported into moe.py (--moe-fast), with the Part B options
+        moe.update(moe_fast=True, moe_count_sort=c.get("count_sort", False))
+        use("exact") # the classes as they are, no bench patches
+    elif variant != "dense":
         use(variant)
     shape = model_shape(c["depth"])
     gpt_config = GPTConfig(sequence_len=seq, vocab_size=tokenizer.get_vocab_size(), n_layer=shape["n_layer"],
@@ -818,11 +827,14 @@ def build_training(c):
         from nanochat import weight_cache
         # FP8 experts quantize their weights only in the refresh, so compiling it is for speed (CPU: eager, as
         # CPU inductor crashes on FP8 graphs)
-        weight_cache.enable(orig_model, compile_refresh=cache == "compiled" or (c["fp8_experts"] and device.type == "cuda"))
+        weight_cache.enable(orig_model, compile_refresh=cache == "compiled" or (c["fp8_experts"] and device.type == "cuda"),
+                            fused_grad=c.get("fused_grad", False))
     # CPU inductor crashes on whole-model FP8 graphs ("stack smashing detected", cache on or off), so CPU
     # plumbing runs with FP8 use aot_eager. The GPU always uses inductor.
     cpu_fp8 = device.type == "cpu" and (c["fp8"] != "none" or c["fp8_experts"])
-    model = torch.compile(orig_model, dynamic=False, backend="aot_eager" if cpu_fp8 else "inductor")
+    graphs = c.get("compile_mode", "default") == "reduce-overhead" and device.type == "cuda" # CUDA graphs (Part B)
+    model = torch.compile(orig_model, dynamic=False, backend="aot_eager" if cpu_fp8 else "inductor",
+                          **(dict(mode="reduce-overhead") if graphs else {}))
     optimizer = orig_model.setup_optimizer(unembedding_lr=0.008, embedding_lr=0.3, weight_decay=0.28) # base_train defaults
     if cache != "off" or c["fp8_experts"]:
         weight_cache.refresh_after_each_step(optimizer, orig_model)
@@ -839,7 +851,11 @@ def build_training(c):
         for _ in range(accum):
             x, y, _ = state["batch"]
             with record_function("phase:forward"):
+                if graphs:
+                    torch.compiler.cudagraph_mark_step_begin()
                 loss = model(x, y)
+                if graphs:
+                    loss = loss.clone() # a CUDA graph reuses its output buffer
                 sync()
             with record_function("phase:backward"):
                 (loss / accum).backward()
@@ -1026,6 +1042,55 @@ def time_configs(configs, args, reps=None, profile=True, save=None):
 # Part "steps" (plan B3): full training steps for every candidate, with repeats and profiles
 
 ADOPT_SAVING = 0.01 # C1 timing: a change must save at least 1% of the pinned step beyond the spread between repeats
+
+
+# -----------------------------------------------------------------------------
+# Part "partb" (Step 4 speed session, Part B): the stack as ported (--moe-fast) and the agent's ideas from
+# run_records/tune/papers/STACK_IDEAS.md that keep outputs bit-identical: counting sort, fused cast-and-accumulate
+# of the expert weight gradients, CUDA graphs. Timing against the port, and bit-identity by deterministic training.
+
+PARTB_ITEMS = (("dense", {}), ("stack", {}), ("port", {}), ("port", dict(count_sort=True)), ("port", dict(fused_grad=True)),
+               ("port", dict(compile_mode="reduce-overhead")), ("port", dict(count_sort=True, fused_grad=True)))
+
+
+def run_partb_part(args, sh):
+    d = args.depth
+    cfg = lambda v, kw, **extra: config(v, depth=d, cache="compiled", **kw, **extra)
+    path = os.path.join(args.out_dir, f"report_partb_d{d}.json")
+    rep = {}
+    save = lambda: dump(rep, path)
+    st = time_configs([cfg(v, kw) for v, kw in PARTB_ITEMS], args, save=lambda out: (rep.update(timing=step_summary(out)), save()))
+    # Bit-identity: 3 deterministic steps each, hashes of all weights; the port twice is the control
+    det = lambda v, kw: attempt(lambda: run_worker("train_hash", cfg(v, kw, deterministic=True), args.out_dir, steps=3))
+    ctrl = [det("port", {}), det("port", {})]
+    rep["control_repeatable"] = None if any(failed(r) for r in ctrl) else ctrl[0]["hash"] == ctrl[1]["hash"]
+    rep["identical"] = {}
+    for v, kw in PARTB_ITEMS[1:]:
+        if (v, kw) == ("port", {}):
+            continue
+        r = det(v, kw)
+        rep["identical"][config_tag(cfg(v, kw))] = r if failed(r) or failed(ctrl[0]) else dict(
+            identical=r["hash"] == ctrl[0]["hash"], loss_diff=max(abs(x - y) for x, y in zip(r["losses"], ctrl[0]["losses"])))
+        save()
+    tag = lambda v, kw: config_tag(cfg(v, kw))
+    dense, port = st[tag("dense", {})], st[tag("port", {})]
+    tokens = next((r["tokens_per_step"] for r in st.values() if not failed(r)), 0)
+    print(f"\nPart B, depth {d}, {tokens:,} tokens per step, weight cache (compiled) everywhere, {args.reps} processes each.")
+    print(f"  Deterministic control (the port twice) repeatable: {rep['control_repeatable']}")
+    print(f"  Timing bar: saves at least {ADOPT_SAVING:.0%} of the port's step beyond the larger spread.")
+    print(f"  {'version':<34}{'ms':>9}{'spread':>8}{'MoE/dense':>11}{'vs port':>10}  timing   bit-identical to port")
+    for v, kw in PARTB_ITEMS:
+        r, name = st[tag(v, kw)], tag(v, kw)
+        if failed(r):
+            print(f"  {name:<34}failed: {r['failed']}")
+            continue
+        ratio = "" if v == "dense" or failed(dense) else f"{r['ms_per_step'] / dense['ms_per_step']:.4f}x"
+        vs = v == "port" and kw and not failed(port)
+        saving = port["ms_per_step"] - r["ms_per_step"] if vs else 0.0
+        verdict = "" if not vs else ("PASS" if saving - max(port["spread"], r["spread"]) >= ADOPT_SAVING * port["ms_per_step"] else "not met")
+        ident = rep["identical"].get(name, {})
+        ident = "" if not ident else ("failed" if failed(ident) else f"{ident['identical']} (loss diff {ident['loss_diff']:.2e})")
+        print(f"  {name:<34}{r['ms_per_step']:>9.1f}{r['spread']:>8.1f}{ratio:>11}{(f'{-saving:+.1f}' if vs else ''):>10}  {verdict:<8} {ident}")
 
 
 def run_steps_part(args, sh):
@@ -1485,7 +1550,7 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
 def main():
     p = argparse.ArgumentParser(description="Speed checks for the MoE dispatch rewrite and the weight cache")
     p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism", "steps", "fp8-layers", "fp8-experts",
-                                      "stack-steps"], default="dispatch")
+                                      "stack-steps", "partb"], default="dispatch")
     p.add_argument("--device-batch-size", type=int, default=None, help="override the depth's default (e.g. after an out-of-memory error); shows in file names")
     p.add_argument("--tokens-per-step", type=int, default=None, help="tokens per optimizer step (sets the micro-steps); shows in file names")
     p.add_argument("--kv-heads", type=int, default=None, help="GQA: key/value heads (default: one per head, as base_train); shows in file names")
@@ -1533,6 +1598,8 @@ def main():
         return run_fp8_experts_part(args, sh)
     if args.part == "stack-steps":
         return run_stack_steps_part(args, sh)
+    if args.part == "partb":
+        return run_partb_part(args, sh)
     report = {"verify": verify(sh)}
     if not args.smoke:
         report["verify"].update(verify_training())

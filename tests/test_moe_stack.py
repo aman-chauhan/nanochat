@@ -72,3 +72,17 @@ def test_dense_run_refuses_moe_fast():
     r = subprocess.run([sys.executable, "-m", "scripts.base_train", "--depth=2", "--moe-fast", "--num-iterations=1"],
                        capture_output=True, text=True, env={**__import__("os").environ, "CUDA_VISIBLE_DEVICES": ""})
     assert r.returncode != 0 and "moe_fast" in (r.stdout + r.stderr)
+
+
+@pytest.mark.parametrize("mode", ["eager", "compiled"])
+def test_part_b_ideas_are_bit_identical(mode):
+    # Counting sort (--moe-count-sort) and fused cast-and-accumulate (--fused-grad): same losses, weights and
+    # balancing biases as the port over 3 steps of 3 micro-steps. In bf16, so the expert casts are cached.
+    import importlib.util, os, subprocess, sys
+    if mode == "compiled" and importlib.util.find_spec("setuptools") is None:
+        pytest.skip("CPU torch.compile needs setuptools")
+    env = dict(os.environ, NANOCHAT_DTYPE="bfloat16", CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.getcwd())
+    r = subprocess.run([sys.executable, "tests/partb_exactness.py", mode], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr[-2000:]
+    line = [l for l in r.stdout.splitlines() if l.startswith("compiled=")][0]
+    assert "count_sort identical=True" in line and "fused_grad identical=True" in line, line
