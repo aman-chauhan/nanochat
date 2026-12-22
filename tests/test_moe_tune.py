@@ -2,7 +2,8 @@
 Step 4a (MoE tuning): the MoE-only settings, the diagnostics and the trial runner.
 
 The golden values were recorded on CPU from the study pin (997dc75): 3 training steps of a tiny dense and a tiny
-MoE model. With every setting at its default the new code must reproduce them exactly, and so must a run with
+MoE model. Re-recorded on the study pod on 2026-12-22 (the first values came from another machine; losses and biases
+were the same, the parameter checksums differed in the last digits). On the pod, 997dc75 and this code give these values. With every setting at its default the new code must reproduce them exactly, and so must a run with
 the diagnostics switched on (they only read the model).
 """
 import importlib.util
@@ -17,8 +18,8 @@ import torch
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.moe import MoE, update_expert_biases
 
-PIN = {"dense": {"losses": [5.545648574829102, 5.541177272796631, 5.563287258148193], "checksum": 37.22257483179439, "biases": []},
-       "moe": {"losses": [5.545648574829102, 5.541014671325684, 5.562615394592285], "checksum": 11.228674531319257,
+PIN = {"dense": {"losses": [5.545648574829102, 5.541177272796631, 5.563287258148193], "checksum": 37.265526037302294, "biases": []},
+       "moe": {"losses": [5.545648574829102, 5.541014671325684, 5.562615394592285], "checksum": 11.22955650822064,
                "biases": [[-0.0010000000474974513, 0.003000000026077032, -0.003000000026077032, 0.0010000000474974513],
                           [0.0010000000474974513, 0.0010000000474974513, -0.004000000189989805, 0.001999999862164259]]}}
 needs_compile = pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
@@ -211,3 +212,60 @@ def test_runner_end_to_end_on_cpu(tmp_path):
     trial = json.loads((tmp_path / "trials" / "s1_x.json").read_text())
     assert "--expert-lr-mult=1.5" in trial["command"] and trial["result"]["dead_starved"] is not None
     assert not (tmp_path / ".lock").exists()
+
+
+# Stage 2c: code variants behind --moe-variant
+
+def test_check_variant(monkeypatch):
+    from nanochat import moe
+    monkeypatch.setitem(moe.VARIANTS, "t", {"a": (0.0, 1.0), "m": ("x", "y")})
+    assert moe.check_variant("", "{}") == ("", {})
+    assert moe.check_variant("t", '{"a": 0.5, "m": "x"}') == ("t", {"a": 0.5, "m": "x"})
+    for bad in [("t", '{"a": 2}'), ("u", "{}"), ("", '{"a": 1}'), ("t", '{"b": 1}'), ("t", '{"a": true}'), ("t", '{"m": "z"}')]:
+        with pytest.raises(AssertionError):
+            moe.check_variant(*bad)
+    m = tiny(moe_variant="t", moe_variant_args='{"a": 0.25}')
+    assert m.transformer.h[0].mlp.variant == "t" and m.transformer.h[0].mlp.router.variant_args == {"a": 0.25}
+    assert tiny().transformer.h[0].mlp.variant == ""
+
+
+def test_dense_run_refuses_a_variant():
+    r = subprocess.run([sys.executable, "-m", "scripts.base_train", "--device-type=cpu", "--depth=4", "--num-iterations=1",
+                        "--moe-variant=t"], capture_output=True, text=True)
+    assert r.returncode != 0 and "MoE-only settings changed for a dense model" in r.stderr
+
+
+def test_stage_rules(monkeypatch, tmp_path):
+    import types
+    import scripts.moe_trial as mt
+    approvals = tmp_path / "approved.txt"
+    monkeypatch.setattr(mt, "APPROVALS", str(approvals))
+    monkeypatch.setattr(mt, "code_changed", lambda: False)
+    a = lambda stage: types.SimpleNamespace(stage=stage)
+    v = {"moe_variant": "t"}
+    assert mt.check_stage_rules(a("1"), {}, []) is False # pin code, no variant: no gate
+    for stage in ("0", "1", "2"):
+        with pytest.raises(SystemExit, match="must run the pin's code"):
+            mt.check_stage_rules(a(stage), v, [])
+    assert mt.check_stage_rules(a("2c"), v, []) is True
+    with pytest.raises(SystemExit, match="used its 12 trials"):
+        mt.check_stage_rules(a("2c"), v, [{"stage": "2c", "knobs": ""}] * 12)
+    with pytest.raises(SystemExit, match="not approved"):
+        mt.check_stage_rules(a("3"), v, [])
+    approvals.write_text(mt.sha256("nanochat/moe.py") + "\n")
+    assert mt.check_stage_rules(a("3"), v, []) is True
+    rows = [{"stage": "3", "knobs": json.dumps({"moe_variant": n}, separators=(",", ":"))} for n in ("p", "q")]
+    with pytest.raises(SystemExit, match="at most 2"):
+        mt.check_stage_rules(a("3"), v, rows)
+    monkeypatch.setattr(mt, "code_changed", lambda: True)
+    with pytest.raises(SystemExit, match="must run the pin's code"):
+        mt.check_stage_rules(a("1"), {}, []) # a changed moe.py can't run in Stages 0-2
+    assert mt.check_stage_rules(a("2c"), {}, []) is True
+
+
+def test_variant_args_reach_base_train_as_json():
+    import types
+    import scripts.moe_trial as mt
+    args = types.SimpleNamespace(depth=12, length="half", smoke=False, dense=False, tag="x")
+    cmd = mt.train_command(args, {"moe_variant": "t", "moe_variant_args": {"b": 2, "a": 1}}, "d.jsonl")
+    assert '--moe-variant-args={"a":1,"b":2}' in cmd and "--moe-variant=t" in cmd

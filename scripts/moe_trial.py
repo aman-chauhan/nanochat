@@ -15,6 +15,7 @@ Outputs (untracked, on the network volume): run_records/tune/results.tsv, trials
 baselines.json. The trial's checkpoint is deleted after it ends.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 OUT = os.environ.get("MOE_TRIAL_OUT", "run_records/tune")
@@ -29,13 +31,14 @@ KNOBS = "dev/autoresearch/knobs.json"
 STEPS = {(12, "half"): 840, (12, "full"): 1680, (16, "half"): 1792, (16, "full"): 3584}
 TIMEOUT_MIN = {(12, "half"): 45, (12, "full"): 80, (16, "half"): 130, (16, "full"): 240}
 RATE_USD_PER_HOUR = 4.39
-BUDGET_USD = 210.0
+BUDGET_USD = 230.0
 # The only settings the agent may change: MoE-only, so the dense model is untouched (dense settings were tuned upstream)
 ALLOWED = {
     "router_lr": float, "router_beta1": float, "router_beta2": float, "router_score": str, "router_logit_scale": float,
     "router_init_scale": float, "moe_routed_scale": float, "expert_init_scale": float, "shared_init_scale": float,
     "moe_aux_coeff": float, "moe_balance_coeff": float, "moe_balance_rule": str, "moe_balance_final_frac": float,
     "expert_lr_mult": float, "shared_lr_mult": float, "expert_wd_mult": float, "expert_momentum_scale": float,
+    "moe_variant": str, "moe_variant_args": dict, # Stage 2c code variants (nanochat/moe.py VARIANTS); checked by check_variant
 }
 # Allowed ranges (inclusive); the study pin's values are inside every range
 RANGES = {
@@ -49,6 +52,15 @@ CHOICES = {"router_score": ("sigmoid", "softmax"), "moe_balance_rule": ("sign", 
 STEP_TIME_LIMIT = 1.02      # at most 2% slower per step (equal-time rule)
 IMBALANCE_LIMIT = 1.5       # worst-layer max/mean load at most 1.5x the baseline's
 SPIKE_FLOOR = 0.10          # loss spike allowed up to max(10%, 2x the baseline's)
+# Stage 2c (approved by the user on 2026-12-22): the agent may edit nanochat/moe.py, behind --moe-variant
+STAGES = ["0", "1", "2", "2c", "3", "4"]
+VARIANT_STAGES = ("2c", "3", "4")   # stages that may use a code variant or a changed moe.py
+STAGE_2C_MAX_TRIALS = 12
+STAGE_3_MAX_VARIANTS = 2
+CODE_BASE_TAG = os.environ.get("MOE_TRIAL_CODE_BASE", "step4a-2c-base")   # git tag on the scaffold commit; diffs and moe.py changes are measured from it
+CODE_FILES_ALLOWED = {"nanochat/moe.py", KNOBS}
+# Approval of a kept variant's moe.py (sha256), written by the supervising session after the user's review; outside the worktree
+APPROVALS = os.environ.get("MOE_TRIAL_APPROVALS", "/workspace/nanochat/run_records/step4a_approvals/stage2c_approved.txt")
 COLUMNS = ["tag", "stage", "depth", "length", "model", "val_bpb", "delta", "margin_vs_dense", "step_ms", "peak_gb",
            "dead_starved", "unused_share", "max_imbalance", "routed_shared_min", "flips", "similarity", "loss_spike",
            "guardrails", "wall_min", "spent_usd", "knobs", "status", "description"]
@@ -91,6 +103,12 @@ def load_knobs(file):
             sys.exit(f"{k}={v} is outside its allowed range {RANGES[k]}")
         if k in CHOICES and v not in CHOICES[k]:
             sys.exit(f"{k} must be one of {CHOICES[k]}")
+    if "moe_variant" in knobs or "moe_variant_args" in knobs:
+        from nanochat.moe import check_variant
+        try:
+            check_variant(knobs.get("moe_variant", ""), knobs.get("moe_variant_args", {}))
+        except AssertionError as e:
+            sys.exit(f"Bad code variant in {file}: {e}")
     return knobs
 
 
@@ -105,7 +123,8 @@ def train_command(args, knobs, diag):
     cmd += ["--core-metric-every=-1", "--sample-every=-1", "--save-every=-1", "--run=dummy", f"--model-tag=tune_{args.tag}"]
     if not args.dense:
         cmd += ["--num-experts=8", "--top-k=1", f"--moe-diag-out={diag}"]
-        cmd += [f"--{k.replace('_', '-')}={v}" for k, v in sorted(knobs.items())]
+        fmt = lambda v: json.dumps(v, sort_keys=True, separators=(",", ":")) if isinstance(v, dict) else v
+        cmd += [f"--{k.replace('_', '-')}={fmt(v)}" for k, v in sorted(knobs.items())]
     return [sys.executable, "-m", "scripts.base_train"] + cmd
 
 
@@ -155,6 +174,80 @@ def guardrails(res, base):
     return ("PASS" if not reasons else "FAIL"), reasons
 
 
+def git(*a):
+    return subprocess.run(["git", *a], capture_output=True, text=True)
+
+
+def sha256(file):
+    return hashlib.sha256(open(file, "rb").read()).hexdigest()
+
+
+def code_changed():
+    """True if nanochat/moe.py differs from the scaffold commit's. Fails closed if the tag is missing."""
+    base = git("show", f"{CODE_BASE_TAG}:nanochat/moe.py")
+    if base.returncode != 0:
+        sys.exit(f"git tag {CODE_BASE_TAG} not found; the Stage 2c code gate can't run. Stop and report.")
+    return hashlib.sha256(base.stdout.encode()).hexdigest() != sha256("nanochat/moe.py")
+
+
+def check_stage_rules(args, knobs, rows):
+    """Stage 2c rules that don't need a trial: where variants may run, trial caps, the user's review."""
+    variant = bool(knobs.get("moe_variant"))
+    changed = code_changed()
+    if (variant or changed) and args.stage not in VARIANT_STAGES:
+        sys.exit(f"Stage {args.stage} must run the pin's code: no moe_variant, and nanochat/moe.py as at {CODE_BASE_TAG}.")
+    if args.stage == "2c" and sum(r["stage"] == "2c" for r in rows) >= STAGE_2C_MAX_TRIALS:
+        sys.exit(f"Stage 2c has used its {STAGE_2C_MAX_TRIALS} trials.")
+    if args.stage in ("3", "4") and variant:
+        if not os.path.exists(APPROVALS) or sha256("nanochat/moe.py") not in open(APPROVALS).read().split():
+            sys.exit(f"This nanochat/moe.py (sha256 {sha256('nanochat/moe.py')[:12]}) is not approved for Stage {args.stage}. "
+                     "Write STAGE_2c.md and wait for the user's review (program.md, Stage 2c).")
+        if args.stage == "3":
+            used = {r["knobs"] for r in rows if r["stage"] == "3" and '"moe_variant":' in r["knobs"]}
+            key = json.dumps(knobs, sort_keys=True, separators=(",", ":"))
+            if key not in used and len(used) >= STAGE_3_MAX_VARIANTS:
+                sys.exit(f"Stage 3 may include at most {STAGE_3_MAX_VARIANTS} configurations with a code variant.")
+    return variant or changed
+
+
+def code_gate(args, knobs):
+    """Before a trial with a changed moe.py or a variant: only allowed files changed, everything committed, the
+    dense and default-MoE golden tests pass, and a CPU smoke trial with these knobs runs. CPU only, with the GPU
+    hidden; not charged to the budget. Passing results are cached by moe.py's hash (and the knobs, for the smoke run)."""
+    names = git("diff", "--name-only", CODE_BASE_TAG, "HEAD").stdout.split()
+    bad = sorted(set(names) - CODE_FILES_ALLOWED)
+    if bad:
+        sys.exit(f"Code gate: files changed since {CODE_BASE_TAG} outside {sorted(CODE_FILES_ALLOWED)}: {bad}")
+    if git("status", "--porcelain").stdout.strip(): # untracked files count too (a new module would bypass the diff)
+        sys.exit("Code gate: commit nanochat/moe.py and knobs.json before the trial (git status is not clean).")
+    cache_file = path("gate_ok.json")
+    cache = json.load(open(cache_file)) if os.path.exists(cache_file) else {}
+    h = sha256("nanochat/moe.py")
+    key = h + " " + json.dumps(knobs, sort_keys=True, separators=(",", ":"))
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONDONTWRITEBYTECODE="1", VIRTUAL_ENV=sys.prefix)
+    uv = ["uv", "run", "--active", "--no-sync", "--with", "pytest", "--with", "setuptools", "python"]
+    if cache.get(h) != "golden":
+        print("code gate: golden tests (dense, default MoE, diagnostics) on CPU...", flush=True)
+        r = subprocess.run(uv + ["-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_moe_tune.py", "-k", "pin or diagnostics"],
+                           capture_output=True, text=True, env=env)
+        if r.returncode != 0 or " passed" not in r.stdout or "skipped" in r.stdout:
+            sys.exit("Code gate FAILED: golden tests. The default path or dense changed.\n" + "\n".join((r.stdout + r.stderr).splitlines()[-30:]))
+        cache[h] = "golden"
+    if knobs.get("moe_variant") and not cache.get(key):
+        print("code gate: CPU smoke trial with these knobs...", flush=True)
+        with tempfile.TemporaryDirectory() as tmp, tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as kf:
+            json.dump(knobs, kf)
+            kf.close()
+            r = subprocess.run(uv + ["-m", "scripts.moe_trial", "--smoke", "--tag", "gate", "--stage", args.stage, "--knobs", kf.name],
+                               capture_output=True, text=True, env=dict(env, MOE_TRIAL_OUT=tmp, MOE_TRIAL_NO_GATE="1"))
+            os.remove(kf.name)
+        if r.returncode != 0 or "val_bpb: none" in r.stdout or "val_bpb:" not in r.stdout:
+            sys.exit("Code gate FAILED: CPU smoke trial.\n" + "\n".join((r.stdout + r.stderr).splitlines()[-30:]))
+        cache[key] = True
+    json.dump(cache, open(cache_file, "w"), indent=1)
+    print("code gate: PASS", flush=True)
+
+
 def run_trial(args):
     os.makedirs(path("trials"), exist_ok=True)
     rows = read_results()
@@ -162,6 +255,10 @@ def run_trial(args):
         sys.exit(f"Tag {args.tag} already used; pick a new one.")
     if spent_usd(rows) >= BUDGET_USD:
         sys.exit(f"Budget reached: ${spent_usd(rows):.2f} of ${BUDGET_USD:.0f}. Stop and report (program.md).")
+    if not args.dense and not args.smoke:
+        knobs = load_knobs(args.knobs)
+        if check_stage_rules(args, knobs, rows) and not os.environ.get("MOE_TRIAL_NO_GATE"):
+            code_gate(args, knobs)
     lock = path(".lock")
     if os.path.exists(lock):
         pid = int(open(lock).read().strip() or 0)
@@ -301,7 +398,7 @@ def rank_check():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--tag")
-    p.add_argument("--stage", type=int, choices=[0, 1, 2, 3, 4])
+    p.add_argument("--stage", choices=STAGES)
     p.add_argument("--length", choices=["half", "full"], default="half")
     p.add_argument("--depth", type=int, choices=[12, 16], default=12)
     p.add_argument("--dense", action="store_true", help="dense reference run (no MoE settings)")

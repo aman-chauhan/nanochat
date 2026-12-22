@@ -40,10 +40,40 @@ References:
 - torchtitan MoE (implementation reference): torchtitan/models/moe/moe.py
 """
 
+import json
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+
+# Step 4a Stage 2c: code variants. Each entry maps a name to its arguments' allowed values: (low, high) for a
+# number, or a tuple of strings. The empty name is the study pin's code path, which must stay unchanged: a
+# variant's code runs only under `if self.variant == "<name>":` in MoE / TopKRouter, or `router.variant` in
+# update_expert_biases (called every training step). The runner checks the dense and default-MoE golden tests
+# before any trial with a changed moe.py.
+VARIANTS = {}
+
+
+def check_variant(name, args="{}"):
+    """Validates a variant name and its arguments (a JSON object or a dict); returns (name, dict)."""
+    args = json.loads(args) if isinstance(args, str) else dict(args)
+    assert isinstance(args, dict), f"variant arguments must be a JSON object, got {args!r}"
+    if not name:
+        assert not args, f"variant arguments given without a variant: {args}"
+        return "", {}
+    assert name in VARIANTS, f"unknown MoE variant {name!r}; registered: {sorted(VARIANTS)}"
+    spec = VARIANTS[name]
+    bad = sorted(set(args) - set(spec))
+    assert not bad, f"variant {name!r} has no arguments {bad}; allowed: {sorted(spec)}"
+    for k, v in args.items():
+        allowed = spec[k]
+        if isinstance(allowed[0], str):
+            assert v in allowed, f"{name}.{k} must be one of {allowed}, got {v!r}"
+        else:
+            assert isinstance(v, (int, float)) and not isinstance(v, bool) and allowed[0] <= v <= allowed[1], \
+                f"{name}.{k}={v!r} is outside {allowed}"
+    return name, args
 
 
 class Linear(nn.Linear):
@@ -205,6 +235,9 @@ class MoE(nn.Module):
         # Step 4a tuning settings (defaults = the study pin)
         self.routed_scale = config.moe_routed_scale  # multiplies the gated routed output
         self.aux_coeff = config.moe_aux_coeff        # sequence-wise balance loss weight (0 = off)
+        # Step 4a Stage 2c code variant ("" = the pin's code path); the router holds it too, for the balancing step
+        self.variant, self.variant_args = check_variant(config.moe_variant, config.moe_variant_args)
+        self.router.variant, self.router.variant_args = self.variant, self.variant_args
 
     def forward(self, x):
         # x: (B, S, D). Notation: T = B*S tokens, K = top_k, E = num_experts.

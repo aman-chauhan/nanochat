@@ -51,6 +51,8 @@ class GPTConfig:
     moe_expert_init_scale: float = 0.4    # routed experts' w_up init range, as a multiple of the attention init range
     moe_shared_init_scale: float = 0.4    # shared expert's w_up init range, same convention
     moe_aux_coeff: float = 0.0            # DeepSeek-V3 sequence-wise balance loss weight (0 = off)
+    moe_variant: str = ""                 # Step 4a Stage 2c: a code variant registered in nanochat/moe.py VARIANTS ("" = the pin's code path)
+    moe_variant_args: str = "{}"          # JSON object of that variant's arguments
 
     def is_moe_layer(self, layer_idx):
         if self.num_experts == 0:

@@ -19,7 +19,7 @@ model is unchanged (golden tests against the study pin).
 3. The GPU must be free: `nvidia-smi` shows no other process. Another Claude Code session supervises the study on
    this pod but runs nothing on the GPU while you work.
 4. Read this file, `scripts/moe_trial.py` (the runner: it enforces the rules below) and `nanochat/moe.py`. You may
-   read anything; you edit only `dev/autoresearch/knobs.json` and notes under `run_records/tune/`.
+   read anything; you edit only `dev/autoresearch/knobs.json`, notes under `run_records/tune/` and, in Stage 2c only, `nanochat/moe.py`.
 5. If `run_records/tune/results.tsv` exists, you are resuming: run `python -m scripts.moe_trial --report`, read the
    latest `run_records/tune/STAGE_*.md`, check `git log --oneline -5`, and continue where it left off.
 
@@ -45,7 +45,7 @@ model is unchanged (golden tests against the study pin).
   | `expert_wd_mult` | 0-4 | **1** |
   | `expert_momentum_scale` | 0.25-4 | **1** |
 
-- **Cannot:** edit any code, tests or other file; change model size, expert count, top-k, batch size, sequence
+- **Cannot:** edit any code, tests or other file (the one exception: `nanochat/moe.py` in Stage 2c, below); change model size, expert count, top-k, batch size, sequence
   length, data or any dense setting; run anything on the GPU except through `scripts.moe_trial`; run two trials at
   once (the runner holds a lock); install packages; delete files; push.
 
@@ -132,8 +132,40 @@ settings only.
 3. With trials left, use your judgment, guided by the diagnostics: settings that were neutral alone, pairs that may
    interact, values between the Stage 1 grid points. Same keep rule. Prefer fewer changed settings when results tie.
 
+**Stage 2c: controlled code changes, half length (at most 12 trials, about $25).** Added on 2026-12-22 with the
+user's approval. Some problems are out of the settings' reach. The router has no weight decay, and no setting reaches
+its weights. Study runs lost experts in edge layers (M4b layer 1; LAST8 layer 15, 2 of 8 experts dead by step 2,000):
+aux-loss-free balancing keeps their token share normal while their gate falls to zero. Here you may change code, in
+one file only.
+1. **Scope:** edit only `nanochat/moe.py`, and only the router (`TopKRouter`), the balancing step
+   (`update_expert_biases`, called every training step) and how routed and shared outputs combine in `MoE.forward`.
+   Examples: router weight decay applied in the balancing step, reviving an expert whose gate stays near zero, a
+   router z-loss, clamping or decaying the selection bias, normalizing the routed vs shared gate. Never change expert
+   count, top-k, expert sizes, active parameters or FLOPs, and never edit any other file.
+2. **Behind a variant:** each idea is registered in `VARIANTS` in `nanochat/moe.py` with its arguments' allowed
+   ranges, and runs only under `if self.variant == "<name>":` (MoE, router) or `router.variant` (balancing step).
+   The empty variant is the pin's code path and must stay byte-for-byte unchanged in behavior. Select it in
+   `knobs.json` with `moe_variant` and `moe_variant_args` (a JSON object).
+3. **One idea per trial,** from Stage 2's final best configuration. Commit `nanochat/moe.py` and `knobs.json`
+   together (`git add nanochat/moe.py dev/autoresearch/knobs.json`), with the idea and the diagnostic that motivated it
+   in the message. Run with `--stage 2c`, tags `s2c_<name>`.
+4. **The runner's code gate** runs first, on CPU, uncharged: only `nanochat/moe.py` and `knobs.json` may differ from
+   the git tag `step4a-2c-base`; everything must be committed; the dense and default-MoE golden tests must pass; a CPU
+   smoke trial with your knobs must run. If it fails, the trial doesn't start: fix the code and try again (gate
+   failures don't count as trials). It takes about 5 minutes when `moe.py` has changed.
+5. **Keep rule:** as in Stage 2 (val_bpb at least the threshold below the current best, guardrails pass, including
+   the 2% step-time limit and no more dead or starved experts). Discard: `git reset --hard` to the current best,
+   which also restores `moe.py`.
+6. **Crashes:** a crash caused by your variant may be fixed and rerun under a new tag. It doesn't count toward the
+   two-crash stop, but every GPU trial counts toward the 12 (the runner enforces the cap).
+7. Write `STAGE_2c.md`: every variant tried, the diff of each kept variant, the diagnostics before and after, and the
+   results table. **If a variant was kept, the user reviews it before Stage 3 runs it:** the runner refuses Stage 3
+   and 4 trials with a variant until the supervising session records the user's approval of that `moe.py`. Don't
+   wait idle: run Stage 3's settings-only configurations first, then the variant ones once approved.
+
 **Stage 3: promote to full length (8 trials, about $22).** Pick the 8 best distinct configurations by half-length
-val_bpb among guardrail-passing trials of Stages 1 and 2, always including Stage 2's final best. Run each at
+val_bpb among guardrail-passing trials of Stages 1, 2 and 2c, always including Stage 2's final best and Stage 2c's
+final best if it kept a variant. At most 2 of the 8 may use a code variant (the runner enforces this). Run each at
 `--length full` (tags `s3_1` to `s3_8`). Then `--rank-check` (Spearman correlation between half and full rankings).
 The **winner** is the configuration with the lowest full-length val_bpb that beats the full-length baseline by at
 least its threshold and passes the guardrails (status `winner`). If none does, the winner is the pin, and Step 4 uses
@@ -153,6 +185,6 @@ otherwise the pin). Then stop.
 ## Stop conditions
 
 Stop (write `run_records/tune/STOPPED.md` with the reason and the state) only when: the runner reports the budget is
-reached ($210, about 48 GPU-hours, enforced by the runner; raised from $170 by the user on 2026-12-22 because trials take about 23 minutes, not 17); Stage 0's first trial took over 25 minutes; two crashes
-in a row not caused by `knobs.json`; the GPU is busy with something else; or Stage 4 is done. Otherwise keep going,
-stage after stage, without asking. If your session restarts, follow Setup step 5.
+reached ($230, about 52 GPU-hours, enforced by the runner; raised from $170 by the user on 2026-12-22, to $210 because trials take about 23 minutes, not 17, then to $230 for Stage 2c); Stage 0's first trial took over 25 minutes; two crashes
+in a row not caused by `knobs.json` (or, in Stage 2c, by your variant); the GPU is busy with something else; or Stage 4 is done. Otherwise keep going,
+stage after stage, without asking. Waiting for the user's review of a Stage 2c variant is not a stop. If your session restarts, follow Setup step 5.
