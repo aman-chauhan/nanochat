@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | **Step 4a (MoE tuning) running** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
+| Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $12.01 after 6 trials (06:16) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $14.57 after Stage 0, 7 trials (06:37) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -856,6 +856,26 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - it fails a variant that alters the default path (the MoE golden and diagnostics tests catch it).
 - **The agent was told** and confirmed: it checked `50815e2`, and its reset base is now `50815e2`. It can't run `git tag`, even to read, so it used `git log --decorate`.
 - **Stage 0 so far:** `s0_moe_full_b` gave 0.852730 against 0.852752 for `full_a`, so the full-length threshold will be the 0.0005 floor. Both full-length MoE baselines have 2 dead or starved experts and pass the guardrails. Spend: $12.01 after 6 trials.
+
+### 2026-12-22 06:42: Step 4a check 2, Stage 0 done
+
+- **Stage 0 done** at 06:36: 7 trials, $14.57, all guardrails PASS. `STAGE_0.md` written.
+
+  | Baseline | val_bpb (mean) | Spread | Threshold | Step ms | Dead/starved max |
+  |---|---|---|---|---|---|
+  | d12 half MoE (3 runs) | 0.900037 | 0.000156 | 0.0005 (floor) | 1147.7 | 1 |
+  | d12 full MoE (2 runs) | 0.852741 | 0.000022 | 0.0005 (floor) | 1149.6 | 2 |
+  | d12 half dense | 0.914032 | | | 972.9 | |
+  | d12 full dense | 0.867865 | | | 970.5 | |
+
+- **At depth 12, MoE is ahead of dense at equal steps** by 0.0140 (half length) and 0.0151 (full length), at about 1.18x the step time. Not an equal-time comparison.
+- **The agent's notes on dead experts:**
+  - they sit in the edge layers again: layer 0 has one dead or starved expert in 3 of 5 MoE baselines and is the most imbalanced layer (max/mean 1.74-1.90);
+  - at full length, layer 11 (the last) also loses one, with the lowest routed/shared ratio (0.25 against a mean of about 0.82);
+  - the experts aren't collapsing (similarity 0.04-0.13).
+- **Stage 1** started at 06:38 (`s1_router_lr_0.0025` first). The agent runs it from a driver script in its own scratchpad. For each of the 42 trials, the script commits `knobs.json`, runs the trial, resets to the commit before it (`50815e2`) and sets status `screen`. It halts on two crashes in a row, a busy GPU, a refused trial or a foreign commit. So `moe-tune`'s HEAD is a short-lived trial commit while a trial runs. This session pushes `moe-tune` only when HEAD is a kept commit, because pushing a trial commit would make the next push non-fast-forward. Origin is at `50815e2`, the Stage 1 base.
+- **Spend:** runner $14.57 for 7 trials. Pod time since the first trial started (03:12:40) to Stage 0's end (06:36:14) is 3.39 h ($14.89), 2% above the runner.
+- **Disk:** 126 of 373 GB (34%).
 
 ## Speed study
 
