@@ -49,11 +49,14 @@ import torch.nn.functional as F
 
 # Step 4a Stage 2c: code variants. Each entry maps a name to its arguments' allowed values: (low, high) for a
 # number, or a tuple of strings. The empty name is the study pin's code path, which must stay unchanged: a
-# variant's code runs only under `if self.variant == "<name>":` in MoE, TopKRouter, ExpertGroup or SharedExpert
-# (each holds the variant), or `router.variant` in update_expert_biases (called every training step). Two hooks in
-# gpt.py reach MoE layers only: MoE.prenorm (the norm in front of the layer) and MoE.init_variant (called after
-# the layer's default init). The runner checks the dense and default-MoE golden tests before any trial with a
-# changed moe.py.
+# variant's code runs only under `if self.variant == "<name>":` in the seams below (MoE, TopKRouter, ExpertGroup
+# and SharedExpert each hold the variant), or `router.variant` in update_expert_biases (called every training
+# step). Seams: TopKRouter.scores_from_logits and route_logits, ExpertGroup.act, SharedExpert.act, MoE.observe,
+# MoE.mix, and two hooks in gpt.py that reach MoE layers only: MoE.prenorm (the norm in front of the layer) and
+# MoE.init_variant (called after the layer's default init). Code between "# >>> protected" and "# <<< protected"
+# is what the speed stack (branch moe-speed) replaces; it must stay exactly as at the code-gate tag, so kept
+# variants carry over to the stack unchanged. The runner checks that, and the dense and default-MoE golden tests,
+# before any trial with a changed moe.py.
 VARIANTS = {}
 
 
@@ -78,11 +81,13 @@ def check_variant(name, args="{}"):
     return name, args
 
 
+# >>> protected: Linear
 class Linear(nn.Linear):
     """Same as gpt.py's Linear (duplicated here to avoid a circular import):
     master weights stay fp32, cast to the activation dtype in forward."""
     def forward(self, x):
         return F.linear(x, self.weight.to(dtype=x.dtype))
+# <<< protected
 
 
 class TopKRouter(nn.Module):
@@ -120,7 +125,12 @@ class TopKRouter(nn.Module):
 
     def scores(self, x):
         """(T, E) fp32 routing scores. The default (sigmoid, logit scale 1) is the study pin's computation."""
-        scores = self.gate(x)                    # (T, E)
+        return self.scores_from_logits(self.gate(x))
+
+    def scores_from_logits(self, logits):
+        """Seam: the gate's logits (T, E) -> fp32 scores. The speed stack computes the logits inside the shared
+        expert's first matmul and calls route_logits, so variants that act on logits or scores belong here."""
+        scores = logits                          # (T, E)
         if self.logit_scale != 1.0:
             scores = scores * self.logit_scale
         if self.score == "softmax":
@@ -129,11 +139,14 @@ class TopKRouter(nn.Module):
 
     def route(self, x):
         """forward() plus the full (T, E) scores, which the sequence-wise balance loss needs."""
-        scores = self.scores(x)
+        return self.route_logits(self.gate(x))
+
+    def route_logits(self, logits):
+        """Seam: route() from the gate's logits (T, E)."""
+        scores = self.scores_from_logits(logits)
         # Bias affects expert SELECTION but not the gating weights
         biased_scores = scores + self.expert_bias
-        # sorted=False: we don't care about the order of the K winners, skip the sort
-        _, selected_experts = torch.topk(biased_scores, k=self.top_k, dim=-1, sorted=False)
+        selected_experts = self.select(biased_scores)  # (T, K)
         top_scores = scores.gather(dim=-1, index=selected_experts)  # (T, K)
         # Histogram of assignments, stays on GPU (no CPU sync); sums to T*K
         num_tokens_per_expert = torch.histc(
@@ -146,8 +159,22 @@ class TopKRouter(nn.Module):
             self.tokens_per_expert_counter += num_tokens_per_expert
         return top_scores, selected_experts, num_tokens_per_expert, scores
 
+    # >>> protected: TopKRouter.select
+    def select(self, biased_scores):
+        """(T, K) indices of the selected experts. The speed stack replaces topk by argmax for top_k = 1."""
+        # sorted=False: we don't care about the order of the K winners, skip the sort
+        _, selected_experts = torch.topk(biased_scores, k=self.top_k, dim=-1, sorted=False)
+        return selected_experts
+    # <<< protected
 
-def run_experts_grouped_mm(w_up, w_down, x, num_tokens_per_expert):
+
+def relu2(h):
+    """The pin's expert activation, relu^2."""
+    return F.relu(h).square()
+
+
+# >>> protected: run_experts
+def run_experts_grouped_mm(w_up, w_down, x, num_tokens_per_expert, act=relu2):
     """All experts in one kernel per projection via torch._grouped_mm.
 
     x must be sorted by expert: rows [0, offsets[0]) belong to expert 0, etc.
@@ -166,13 +193,13 @@ def run_experts_grouped_mm(w_up, w_down, x, num_tokens_per_expert):
     # grouped_mm is bf16-only and wants the right operand column-major over the
     # last two dims — transpose of a contiguous tensor gives exactly that view.
     h = torch._grouped_mm(x.bfloat16(), w_up.bfloat16().transpose(-2, -1), offs=offsets)  # (R, H)
-    h = F.relu(h).square()
+    h = act(h)
     out = torch._grouped_mm(h, w_down.bfloat16().transpose(-2, -1), offs=offsets)  # (R, D)
     return out.type_as(x)
 
 
 @torch.compiler.disable
-def run_experts_for_loop(w_up, w_down, x, num_tokens_per_expert):
+def run_experts_for_loop(w_up, w_down, x, num_tokens_per_expert, act=relu2):
     """Fallback for CPU/MPS where grouped_mm isn't available. The .tolist()
     is a device sync, hence @torch.compiler.disable; only used off-CUDA."""
     token_counts = [int(c) for c in num_tokens_per_expert.tolist()]
@@ -182,10 +209,11 @@ def run_experts_for_loop(w_up, w_down, x, num_tokens_per_expert):
         # No empty-chunk skip: matmul with (0, dim) tensors is valid and produces
         # zero gradients (vs None), which the optimizer needs for stacking.
         h = chunk @ w_up[i].to(chunk.dtype).T
-        h = F.relu(h).square()
+        h = act(h)
         h = h @ w_down[i].to(chunk.dtype).T
         outputs.append(h)
     return torch.cat(outputs, dim=0)
+# <<< protected
 
 
 class ExpertGroup(nn.Module):
@@ -196,10 +224,16 @@ class ExpertGroup(nn.Module):
         self.w_up = nn.Parameter(torch.empty(num_experts, expert_hidden_dim, dim))
         self.w_down = nn.Parameter(torch.empty(num_experts, dim, expert_hidden_dim))
 
+    def act(self, h):
+        """Seam: the routed experts' activation on the hidden rows (R, H). "" = relu^2."""
+        return relu2(h)
+
+    # >>> protected: ExpertGroup.forward
     def forward(self, x, num_tokens_per_expert):
         if x.is_cuda:
-            return run_experts_grouped_mm(self.w_up, self.w_down, x, num_tokens_per_expert)
-        return run_experts_for_loop(self.w_up, self.w_down, x, num_tokens_per_expert)
+            return run_experts_grouped_mm(self.w_up, self.w_down, x, num_tokens_per_expert, self.act)
+        return run_experts_for_loop(self.w_up, self.w_down, x, num_tokens_per_expert, self.act)
+    # <<< protected
 
 
 class SharedExpert(nn.Module):
@@ -210,9 +244,15 @@ class SharedExpert(nn.Module):
         self.w_up = Linear(dim, expert_hidden_dim, bias=False)
         self.w_down = Linear(expert_hidden_dim, dim, bias=False)
 
+    def act(self, h):
+        """Seam: the shared expert's activation on its hidden rows (T, H). "" = relu^2."""
+        return relu2(h)
+
+    # >>> protected: SharedExpert.forward
     def forward(self, x):
-        h = F.relu(self.w_up(x)).square()
+        h = self.act(self.w_up(x))
         return self.w_down(h)
+    # <<< protected
 
 
 class MoE(nn.Module):
@@ -250,6 +290,16 @@ class MoE(nn.Module):
         """Called by GPT.init_weights after this layer's default init (s = the attention init bound). "" = no change."""
         pass
 
+    def observe(self, routed_output, num_tokens_per_expert):
+        """Seam: sees the routed experts' outputs (R, D), expert-sorted and before gating, with the rows per
+        expert (E,), e.g. to keep per-expert statistics in buffers. "" = nothing."""
+        pass
+
+    def mix(self, routed, shared):
+        """Seam: the layer's output from the routed output (T, D; gated, summed over slots) and the shared
+        expert's (T, D). "" = their sum."""
+        return routed + shared
+
     def forward(self, x):
         # x: (B, S, D). Notation: T = B*S tokens, K = top_k, E = num_experts.
         B, S, D = x.shape
@@ -257,6 +307,7 @@ class MoE(nn.Module):
 
         # Route: each token picks its top-K experts
         use_aux = self.aux_coeff > 0 and self.training
+        # >>> protected: MoE dispatch (route, permute, experts, combine; the speed stack replaces this block)
         if use_aux:
             top_scores, selected_experts, num_tokens_per_expert, scores = self.router.route(x_flat)
         else:
@@ -280,6 +331,7 @@ class MoE(nn.Module):
 
         # Expert MLPs on the expert-sorted rows, gated by their scores on the way out
         routed_output = self.experts(routed_input, num_tokens_per_expert)  # (T*K, D)
+        self.observe(routed_output, num_tokens_per_expert)
         routed_output = routed_output * scores_sorted.unsqueeze(-1).to(routed_output.dtype)
 
         # Combine: un-permute the rows back to their original (token, slot)
@@ -289,8 +341,9 @@ class MoE(nn.Module):
         combined = torch.zeros(B * S * self.top_k, D, dtype=routed_output.dtype, device=routed_output.device)
         combined[token_indices_sorted] = routed_output       # (T*K, D)
         output = combined.view(B * S, self.top_k, D).sum(dim=1)  # (T, D)
+        # <<< protected
 
-        output = output + shared_output
+        output = self.mix(output, shared_output)
         if use_aux:
             aux = sequence_balance_loss(scores, selected_experts, B, S, self.router.num_experts, self.top_k)
             output = AuxLoss.apply(output, aux * self.aux_coeff)

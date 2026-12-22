@@ -74,11 +74,18 @@ reason that isn't `knobs.json`, stop and write `run_records/tune/STOPPED.md`.
 ## Decision rules
 
 - **Threshold:** for each depth and length, `baselines.json` holds the Stage 0 mean and a threshold,
-  max(0.0005, 2 x the spread of the repeated baseline runs). A change *helps* if it lowers val_bpb by at least the
-  threshold, *hurts* if it raises it by at least the threshold, and is *neutral* otherwise.
+  max(0.0005, 2 x the spread of the repeated baseline runs).
+- **Equal-time delta** (from Stage 2 on; user, 2026-12-22). Step 4 compares models at equal training time, so a
+  faster step is worth more steps. Every decision uses `delta_equal_time` = delta + k x ln(step_ms / baseline
+  step_ms), which the runner prints after each trial and `--report` lists (`eq-time`). At depth 12, k is from Stage
+  0's half vs full baselines (about 0.068: 1% faster is worth about -0.0007); at depth 16 it is from the study's M1
+  vs M4b (about 0.036). A change *helps* if its equal-time delta is at least the threshold below the comparison
+  point, *hurts* if it is at least the threshold above it, and is *neutral* otherwise. Speed-only gains count. The
+  raw delta (equal steps) is reported too.
 - **Guardrails** (the runner checks them against the baseline; a trial that fails can't be kept or promoted):
   no NaN, Flash Attention 3 loaded, no more dead or starved experts than the baseline, worst-layer load imbalance at
-  most 1.5x the baseline's, step time at most 2% slower (the equal-time rule), loss spikes at most
+  most 1.5x the baseline's, step time at most 10% slower (a sanity cap; speed itself is scored by the equal-time
+  delta), loss spikes at most
   max(10%, 2x the baseline's), total and active parameters and FLOPs per token within 1% of the baseline's.
 - **Diagnostics guide, they don't decide.** Use them to choose what to try next (for example, a large balancing bias
   with flat routing suggests a lower `moe_balance_coeff`; a tiny routed / shared ratio suggests `moe_routed_scale`
@@ -119,14 +126,17 @@ setting per trial, status `screen`, and reset `knobs.json` to `{}` after each:
 | `expert_wd_mult` | 0.0, 0.5, 2.0 |
 | `expert_momentum_scale` | 0.5, 2.0 |
 
-`--report` then lists each change as helps, hurts, neutral or guardrail FAIL. A setting is *sensitive* if any of its
-values helps or hurts.
+`--report` then lists each change as helps, hurts, neutral or guardrail FAIL, by its equal-time delta. A setting is
+*sensitive* if any of its values helps or hurts.
 
 **Stage 2: combine and refine, half length (at most 20 trials, about $32; the runner enforces the cap).** Autoresearch
 proper, on the sensitive settings only. Changed on 2026-12-22 by the user from at most 35, to give Stage 2c more trials.
+0. First, one check of the new code base (`step4a-2c-base3`), not counted in the 20: `knobs.json` = `{}`, tag
+   `s0_moe_half_base3`, `--stage 0`, status `reference`. It must land within the threshold of the half-length
+   baseline's val_bpb and within 0.5% of its step time (1,148 ms). If not, stop and write `STOPPED.md`.
 1. Greedy: take each sensitive setting's best helping value from Stage 1, best first. Add one at a time to the current
-   best configuration; *keep* (status `keep`, the commit stays) if val_bpb falls by at least the threshold below the
-   current best and guardrails pass; otherwise *discard* (status `discard`, `git reset --hard` to the current best).
+   best configuration; *keep* (status `keep`, the commit stays) if its equal-time delta is at least the threshold
+   below the current best's and guardrails pass; otherwise *discard* (status `discard`, `git reset --hard` to the current best).
 2. Refine: for each setting in the current best, try one step further in its helping direction and the midpoint
    between the pin and its value, within the ranges. Same keep rule.
 3. With trials left, use your judgment, guided by the diagnostics: settings that were neutral alone, pairs that may
@@ -139,13 +149,19 @@ edge layers (M4b layer 1; LAST8 layer 15, 2 of 8 experts dead by step 2,000; her
 length): aux-loss-free balancing keeps their token share normal while their gate falls to zero. Here you change
 code, in one file only. Your paper summaries from Stage 1 (`run_records/tune/papers/`) are there to use; paper reading
 itself ended with Stage 1.
-1. **Scope:** edit only `nanochat/moe.py`, and only the MoE layer:
+1. **Scope:** edit only `nanochat/moe.py`, and only the MoE layer, through its **seams**, so every kept variant
+   carries over unchanged to the speed stack that Step 4 will adopt (branch `moe-speed`). The code between
+   `# >>> protected` and `# <<< protected` (the dispatch block in `MoE.forward`, `run_experts_*`,
+   `ExpertGroup.forward`, `SharedExpert.forward`, `TopKRouter.select`, `Linear`) is what the stack replaces: never
+   edit it; the code gate refuses any change there. Seams: `TopKRouter.scores_from_logits` and `route_logits`,
+   `update_expert_biases`, `ExpertGroup.act`, `SharedExpert.act`, `MoE.observe` (sees the expert outputs before
+   gating), `MoE.mix` (routed + shared), `MoE.prenorm`, `MoE.init_variant`. What you may change:
    - the router (`TopKRouter`), the balancing step (`update_expert_biases`, called every training step) and how
      routed and shared outputs combine in `MoE.forward`. Examples: router weight decay applied in the balancing step,
      reviving an expert whose gate stays near zero, a router z-loss, clamping or decaying the selection bias,
      normalizing the routed vs shared gate;
-   - the experts' and shared expert's **activation** (now relu^2 in `run_experts_grouped_mm`, `run_experts_for_loop`
-     and `SharedExpert.forward`), only functions without weights (GELU, SiLU, relu^p, leaky relu^2, ...);
+   - the experts' and shared expert's **activation** (relu^2 at the pin; `ExpertGroup.act`, `SharedExpert.act`),
+     only functions without weights (GELU, SiLU, relu^p, leaky relu^2, ...);
    - **normalization** in the MoE layer: inside it, or in place of the RMSNorm in front of it (`MoE.prenorm`, which
      `Block.forward` calls), only norms without learned weights;
    - the **initialization** of the MoE layer's weights (router, experts, shared expert) in `MoE.init_variant`, which
@@ -156,8 +172,8 @@ itself ended with Stage 1.
    activations (SwiGLU, GeGLU) are out: at this width the gate matrix adds 26% to total parameters. The runner
    enforces sizes: total and active parameters and FLOPs per token within 1% of the baseline (a guardrail).
 2. **Behind a variant:** each idea is registered in `VARIANTS` in `nanochat/moe.py` with its arguments' allowed
-   ranges, and runs only under `if self.variant == "<name>":` (MoE, TopKRouter, ExpertGroup and SharedExpert all
-   hold it; pass it to the `run_experts_*` functions if needed) or `router.variant` (balancing step). The empty
+   ranges, and runs only under `if self.variant == "<name>":` in a seam (MoE, TopKRouter, ExpertGroup and
+   SharedExpert all hold it) or `router.variant` (balancing step). The empty
    variant is the pin's code path and must stay byte-for-byte unchanged in behavior. Select it in `knobs.json` with
    `moe_variant` and `moe_variant_args` (a JSON object).
 3. **One idea per trial, building on what is kept.** Start from Stage 2's final best configuration. A kept idea stays
@@ -168,9 +184,10 @@ itself ended with Stage 1.
 4. **The runner's code gate** runs first, on CPU, uncharged: only `nanochat/moe.py` and `knobs.json` may differ from
    the git tag `step4a-2c-base2`; everything must be committed; the dense and default-MoE golden tests must pass; a
    CPU smoke trial with your knobs must run. If it fails, the trial doesn't start: fix the code and try again (gate
-   failures don't count as trials). It takes about 5 minutes when `moe.py` has changed.
-5. **Keep rule:** as in Stage 2 (val_bpb at least the threshold below the current best, guardrails pass, including
-   the 2% step-time limit, the 1% size limit and no more dead or starved experts). Discard: `git reset --hard` to
+   failures don't count as trials). It takes about 5 minutes when `moe.py` has changed. The gate also refuses any
+   change inside a protected block.
+5. **Keep rule:** as in Stage 2 (equal-time delta at least the threshold below the current best's, guardrails pass,
+   including the 10% step-time cap, the 1% size limit and no more dead or starved experts). Discard: `git reset --hard` to
    the current best, which also restores `moe.py`.
 6. **Crashes:** a crash caused by your variant may be fixed and rerun under a new tag. It doesn't count toward the
    two-crash stop, but every GPU trial counts toward the 40.
@@ -180,18 +197,19 @@ itself ended with Stage 1.
    `FINAL.md`.
 
 **Stage 3: promote to full length (8 trials, about $22).** Pick the 8 best distinct configurations by half-length
-val_bpb among guardrail-passing trials of Stages 1, 2 and 2c, always including Stage 2's final best and Stage 2c's
+equal-time delta among guardrail-passing trials of Stages 1, 2 and 2c, always including Stage 2's final best and Stage 2c's
 final best if it kept a variant. At most 2 of the 8 may use a code variant (the runner enforces this). Run each at
 `--length full` (tags `s3_1` to `s3_8`). Then `--rank-check` (Spearman correlation between half and full rankings).
-The **winner** is the configuration with the lowest full-length val_bpb that beats the full-length baseline by at
-least its threshold and passes the guardrails (status `winner`). If none does, the winner is the pin, and Step 4 uses
+The **winner** is the configuration with the lowest full-length equal-time delta that beats the full-length baseline
+by at least its threshold (equal-time delta at most minus the threshold) and passes the guardrails (status `winner`). If none does, the winner is the pin, and Step 4 uses
 the pin's settings. If the rank correlation is below 0.5, say in `STAGE_3.md` that half-length screening did not
 predict full length well.
 
 **Stage 4: confirm at depth 16 (1 trial, about $9).** Run the winner with `--depth 16 --length full` (tag
 `s4_winner`); skip this stage if the winner is the pin. Compare with M1, the study's depth-16 MoE run at the same
-length, seed and data: val_bpb **0.784864**. The tuning is **confirmed** if `s4_winner` is at least 0.001 lower
-(about 2.7x the M1-M1b seed difference, 0.000375) with no NaN or dead experts. If not confirmed and budget remains,
+length, seed and data: val_bpb **0.784864** at a median 2,043.65 ms per step. The tuning is **confirmed** if
+`s4_winner`'s `vs_M1_equal_time` (printed by the runner: val_bpb - 0.784864 + k x ln(step_ms / 2,043.65)) is at most
+-0.001 (about 2.7x the M1-M1b seed difference, 0.000375) with no NaN or dead experts. Report the raw `vs_M1` too. If not confirmed and budget remains,
 run the Stage 3 runner-up the same way (tag `s4_runner_up`).
 
 Then write `run_records/tune/FINAL.md`: the winner's settings as `base_train` flags, every stage's result, the rank

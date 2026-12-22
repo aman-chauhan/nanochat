@@ -17,6 +17,7 @@ baselines.json. The trial's checkpoint is deleted after it ends.
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -49,7 +50,13 @@ RANGES = {
 }
 CHOICES = {"router_score": ("sigmoid", "softmax"), "moe_balance_rule": ("sign", "proportional")}
 # Guardrails against the Stage 0 baseline of the same depth and length
-STEP_TIME_LIMIT = 1.02      # at most 2% slower per step (equal-time rule)
+STEP_TIME_LIMIT = 1.10      # sanity cap: at most 10% slower per step (speed is scored by the equal-time delta)
+# Equal-time scoring (user, 2026-12-22): a trial x times slower per step would get 1/x of the steps in the same
+# time, worth about TIME_K * ln(x) of val_bpb, so delta_time = delta + TIME_K * ln(step_ms / baseline step_ms).
+# Depth 12: Stage 0's half vs full MoE baselines (twice the steps), computed from baselines.json. Depth 16: the
+# study's M1 (3,584 steps, 0.784864) vs M4b (14,336 steps, 0.735640). Approximate: the local slope falls with length.
+TIME_K_D16 = (0.784864 - 0.735640) / math.log(14336 / 3584)
+M1_VAL_BPB, M1_STEP_MS = 0.784864, 2043.65  # Stage 4's reference: M1, median step time from its log
 IMBALANCE_LIMIT = 1.5       # worst-layer max/mean load at most 1.5x the baseline's
 SPIKE_FLOOR = 0.10          # loss spike allowed up to max(10%, 2x the baseline's)
 # Stage 2c (approved by the user on 2026-12-22): the agent may edit nanochat/moe.py, behind --moe-variant
@@ -59,7 +66,7 @@ STAGE_2_MAX_TRIALS = 20
 STAGE_2C_MAX_TRIALS = 40
 SIZE_LIMIT = 0.01          # total and active parameters and FLOPs per token within 1% of the baseline
 STAGE_3_MAX_VARIANTS = 2
-CODE_BASE_TAG = os.environ.get("MOE_TRIAL_CODE_BASE", "step4a-2c-base2")   # git tag on the scaffold commit; diffs and moe.py changes are measured from it
+CODE_BASE_TAG = os.environ.get("MOE_TRIAL_CODE_BASE", "step4a-2c-base3")   # git tag on the scaffold commit; diffs and moe.py changes are measured from it
 CODE_FILES_ALLOWED = {"nanochat/moe.py", KNOBS}
 # Approval of a kept variant's moe.py (sha256), written by the supervising session after the user's review; outside the worktree
 COLUMNS = ["tag", "stage", "depth", "length", "model", "val_bpb", "delta", "margin_vs_dense", "step_ms", "peak_gb",
@@ -165,6 +172,28 @@ def base_size(base):
     return parse_log(open(log).read()) if log and os.path.exists(log) else {}
 
 
+def time_k(depth, bases=None):
+    """val_bpb per unit of ln(training steps), for the equal-time delta."""
+    if depth == 16:
+        return TIME_K_D16
+    bases = load_baselines() if bases is None else bases
+    half, full = bases.get("d12_half_moe"), bases.get("d12_full_moe")
+    if not half or not full:
+        return None
+    return (half["val_bpb"] - full["val_bpb"]) / math.log(STEPS[(12, "full")] / STEPS[(12, "half")])
+
+
+def delta_time(delta, step_ms, base_step_ms, k):
+    """The equal-time delta: delta plus the val_bpb worth of the step-time difference (negative = better)."""
+    if delta is None or not step_ms or not base_step_ms or k is None:
+        return None
+    return delta + k * math.log(step_ms / base_step_ms)
+
+
+def protected_blocks(text):
+    return re.findall(r"^[ \t]*# >>> protected.*?# <<< protected", text, re.S | re.M)
+
+
 def guardrails(res, base):
     """Returns (verdict, reasons). Without a baseline only NaN and FA3 are checked."""
     reasons = []
@@ -230,6 +259,10 @@ def code_gate(args, knobs):
     bad = sorted(set(names) - CODE_FILES_ALLOWED)
     if bad:
         sys.exit(f"Code gate: files changed since {CODE_BASE_TAG} outside {sorted(CODE_FILES_ALLOWED)}: {bad}")
+    base_moe = git("show", f"{CODE_BASE_TAG}:nanochat/moe.py").stdout
+    if protected_blocks(open("nanochat/moe.py").read()) != protected_blocks(base_moe):
+        sys.exit(f"Code gate: a protected block of nanochat/moe.py differs from {CODE_BASE_TAG} (the speed stack "
+                 "replaces those blocks; put variant code in the seams, see the comment above VARIANTS).")
     if git("status", "--porcelain").stdout.strip(): # untracked files count too (a new module would bypass the diff)
         sys.exit("Code gate: commit nanochat/moe.py and knobs.json before the trial (git status is not clean).")
     cache_file = path("gate_ok.json")
@@ -313,6 +346,10 @@ def run_trial(args):
         dense = bases.get(baseline_key(args.depth, args.length, True))
         verdict, reasons = guardrails(res, None if args.dense else base)
         res["delta"] = res["val_bpb"] - base["val_bpb"] if base and res["val_bpb"] is not None else None
+        res["delta_time"] = delta_time(res["delta"], res["step_ms"], (base or {}).get("step_ms"), time_k(args.depth, bases))
+        if args.depth == 16 and args.length == "full" and not args.dense and res["val_bpb"] is not None:
+            res["vs_m1"] = res["val_bpb"] - M1_VAL_BPB
+            res["vs_m1_time"] = delta_time(res["vs_m1"], res["step_ms"], M1_STEP_MS, TIME_K_D16)
         res["margin_vs_dense"] = dense["val_bpb"] - res["val_bpb"] if dense and res["val_bpb"] is not None and not args.dense else None
         rows = read_results()
         f6 = lambda v: "" if v is None else f"{v:.6f}"
@@ -333,6 +370,9 @@ def run_trial(args):
         print(f"val_bpb: {row['val_bpb'] or 'none'}")
         print(f"val_curve: {', '.join(f'{v:.4f}' for _, v in res['curve'])}")
         print(f"delta_vs_baseline: {row['delta'] or 'n/a'}")
+        print(f"delta_equal_time: {f6(res['delta_time']) or 'n/a'}  (delta + {time_k(args.depth, bases) or 0:.4f} x ln(step_ms / baseline's))")
+        if res.get("vs_m1") is not None:
+            print(f"vs_M1: {res['vs_m1']:+.6f}  vs_M1_equal_time: {f6(res['vs_m1_time'])}  (M1 {M1_VAL_BPB}, {M1_STEP_MS} ms per step)")
         print(f"margin_vs_dense: {row['margin_vs_dense'] or 'n/a'}")
         print(f"step_ms: {row['step_ms']}  peak_gb: {row['peak_gb']}  wall_min: {wall_min:.1f}")
         print(f"dead_or_starved_experts: {row['dead_starved']}  unused_share_max: {row['unused_share']}  max_imbalance: {row['max_imbalance']}")
@@ -377,17 +417,23 @@ def report():
     bases = load_baselines()
     print(f"spent ${spent_usd(rows):.2f} of ${BUDGET_USD:.0f} over {len(rows)} trials; baselines: "
           + ", ".join(f"{k} {v['val_bpb']:.6f} (threshold {v['threshold']:.4f})" for k, v in bases.items()))
+    def dt(r):
+        b = bases.get(baseline_key(int(r["depth"]), r["length"], r["model"] == "dense"))
+        if not r["delta"] or not b or r["model"] == "dense":
+            return None
+        return delta_time(float(r["delta"]), float(r["step_ms"]) if r["step_ms"] else None, b.get("step_ms"), time_k(int(r["depth"]), bases))
     for r in rows:
+        d_t = dt(r)
         print(f"{r['tag']:<34} s{r['stage']} d{r['depth']} {r['length']:<4} {r['val_bpb'] or 'crash':<9} delta {r['delta'] or '-':<10}"
-              f" {r['guardrails']:<5} {r['status']:<8} {r['knobs']}")
-    s1 = [r for r in rows if r["stage"] == "1" and r["delta"]]
+              f" eq-time {'-' if d_t is None else f'{d_t:+.6f}':<10} {r['guardrails']:<5} {r['status']:<8} {r['knobs']}")
+    s1 = [r for r in rows if r["stage"] == "1" and dt(r) is not None]
     thr = bases.get("d12_half_moe", {}).get("threshold")
     if s1 and thr:
-        print(f"\nStage 1 sensitivity (threshold {thr:.4f}): helps <= -{thr:.4f}, hurts >= +{thr:.4f}")
-        for r in sorted(s1, key=lambda r: float(r["delta"])):
-            d = float(r["delta"])
+        print(f"\nStage 1 sensitivity, equal-time delta (threshold {thr:.4f}): helps <= -{thr:.4f}, hurts >= +{thr:.4f}")
+        for r in sorted(s1, key=dt):
+            d = dt(r)
             verdict = "helps" if d <= -thr and r["guardrails"] == "PASS" else "hurts" if d >= thr else "neutral" if r["guardrails"] == "PASS" else "guardrail FAIL"
-            print(f"  {r['knobs']:<50} {d:+.6f}  {verdict}")
+            print(f"  {r['knobs']:<50} {d:+.6f}  {verdict}  (equal steps {float(r['delta']):+.6f}, {r['step_ms']} ms)")
 
 
 def rank_check():

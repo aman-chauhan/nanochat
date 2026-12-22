@@ -190,9 +190,35 @@ def test_runner_guardrails():
     base = dict(dead_starved_max=0, max_imbalance=2.0, step_ms=1000.0, loss_spike=0.02)
     ok = dict(val_bpb=0.9, nan=False, fa3=True, dead_starved=0, max_imbalance=2.5, step_ms=1015.0, loss_spike=0.05)
     assert guardrails(ok, base) == ("PASS", [])
-    for k, v in (("dead_starved", 1), ("max_imbalance", 3.1), ("step_ms", 1030.0), ("loss_spike", 0.2), ("fa3", False), ("nan", True)):
+    assert guardrails(dict(ok, step_ms=1090.0), base) == ("PASS", []) # speed is scored by the equal-time delta; 10% is a cap
+    for k, v in (("dead_starved", 1), ("max_imbalance", 3.1), ("step_ms", 1110.0), ("loss_spike", 0.2), ("fa3", False), ("nan", True)):
         verdict, reasons = guardrails(dict(ok, **{k: v}), base)
         assert verdict == "FAIL" and reasons, k
+
+
+def test_equal_time_delta():
+    import math
+    import scripts.moe_trial as mt
+    bases = {"d12_half_moe": dict(val_bpb=0.90), "d12_full_moe": dict(val_bpb=0.85)}
+    k = mt.time_k(12, bases)
+    assert k == pytest.approx(0.05 / math.log(2)) and mt.time_k(16) == pytest.approx(0.049224 / math.log(4))
+    assert mt.delta_time(-0.0004, 1000.0, 1000.0, k) == pytest.approx(-0.0004)
+    # 1% faster at equal val_bpb is worth k * ln(1.01) ~ 0.0007; 1% slower costs the same
+    assert mt.delta_time(0.0, 990.0, 1000.0, k) == pytest.approx(k * math.log(0.99))
+    assert mt.delta_time(0.0, 1010.0, 1000.0, k) > 0.0007
+    assert mt.delta_time(None, 1000.0, 1000.0, k) is None and mt.time_k(12, {}) is None
+
+
+def test_protected_blocks_are_what_the_gate_compares():
+    import scripts.moe_trial as mt
+    text = open("nanochat/moe.py").read()
+    blocks = mt.protected_blocks(text)
+    assert len(blocks) == 6 and all(b.rstrip().endswith("# <<< protected") for b in blocks)
+    seam = text.replace('        """Seam: the routed experts\' activation on the hidden rows (R, H). "" = relu^2."""\n        return relu2(h)',
+                        '        if self.variant == "x":\n            return F.gelu(h)\n        return relu2(h)')
+    assert seam != text and mt.protected_blocks(seam) == blocks # a seam edit passes
+    inside = text.replace("h = act(h)\n    out = torch._grouped_mm", "h = F.gelu(h)\n    out = torch._grouped_mm")
+    assert inside != text and mt.protected_blocks(inside) != blocks # an edit inside a protected block fails
 
 
 def test_size_guardrail(monkeypatch):
