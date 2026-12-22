@@ -11,7 +11,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 | Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`; the agent moves to it after Stage 1) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $74.93 after 43 trials, Stage 1 at 36 of 42 (20:34) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running, pausing after Stage 1's 42nd trial for the stack checks and 12 reruns; runner's spend $74.93 after 43 trials (20:34) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -1014,6 +1014,33 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - I stopped the remaining test run. No more CPU-heavy work runs while trials run.
 - **Branch not pushed:** `moe-tune` was not pushed, because HEAD is the transient trial commit `54fa091`. `origin/moe-tune` stays at `50815e2`.
 - **Next:** Stage 1 should end around 22:55.
+
+### 2026-12-22 21:20: Step 4a pause after Stage 1; trials slowed by this session's CPU tests
+
+- **The user decided:**
+  - pause Step 4a at the end of Stage 1;
+  - use the pause for the speed-bench fixes and the stack's checks, with or without the GPU;
+  - rerun every trial this session's CPU-heavy tests affected;
+  - then go on to Stage 2.
+- **Agent told (21:00):** finish Stage 1's last 4 trials (ending about 22:40), write `run_records/tune/PAUSED.md` and wait. It must not write STAGE_1.md or touch git until the reruns are done. The agent's claim that `moe_balance_coeff` 3e-3 ran near the window is wrong: it ran 11:54-12:17, with no test running.
+- **Overlap evidence:** this session's CPU-heavy runs, from the transcript, were 05:56-06:06, 10:17-10:26, 16:43-16:56 and 17:36-20:34 UTC. Each trial's timed steps were matched against those windows. Step medians in the overlap were checked against the same trial's clean steps, and against start-of-run slowdowns in trials that had no overlap.
+- **Affected, to rerun (12, Stage 1):**
+  - tail of the run: `router_score_softmax` (overlap steps median +20 ms, a 3.8 s step) and `expert_init_scale` 0.8 (+17 ms, steps up to 4.7 s);
+  - start of the run: `router_logit_scale` 0.5 (+13 ms, a 1.6 s step), `expert_init_scale` 1.0 (a 5.4 s step) and `shared_lr_mult` 2.0 (first ~130 steps at 1,400-1,480 ms);
+  - most or all of the run: `expert_lr_mult` 1.5, and `shared_init_scale` 0.8 and 1.0, `expert_lr_mult` 0.5 and 2.0, `shared_lr_mult` 0.5 and 1.5.
+- **Overlapped but not affected:**
+  - `shared_init_scale` 0.2: last 1.5 min, no change in its step times.
+  - `s0_moe_full_b`: last ~3 min, median unchanged at 1147.5 ms.
+  - `s0_dense_full`: first ~5 min, median +0.4%, but no rule uses the dense step time.
+- **What CPU load changes:** step times, and through them the 2% step-time guardrail and the equal-time delta, not val_bpb.
+- **Cost of the reruns:** about $20 of the runner's spend ($1.65 each). That would take the worst case to about $242, against the $230 stop.
+- **During the pause, on the GPU:** `run_records/run_speed_D.sh` on `step4-partb` `792d097` (adds the port as a rounding-check candidate). It refuses unless PAUSED.md exists, no trial is running and the GPU is free.
+  - Part A rounding check, determinism part with the stack and the port: about $2.
+  - Part B, the `partb` part at depth 16 and at depth 24 with 524,288 tokens: about $8.
+  - The stack's d12 half trial (`--moe-fast --cache-weights=compiled`): about $1.70.
+  - The GPU-visible `test_step0` and `test_moe_stack`.
+  - About 2.7 h in all.
+- **On CPU:** the full test suite runs while the rounding check runs. The timing parts wait for it to finish.
 
 ## Speed study
 
