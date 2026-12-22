@@ -9,9 +9,9 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 | | |
 |---|---|
 | Current step | **Step 4a (MoE tuning) running** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
-| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`, stop raised in `1cba9ce` (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
-| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210 on 2026-12-22; 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $1.68 after 1 trial (03:41) |
+| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; 4b and 4c not yet priced |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $12.01 after 6 trials (06:16) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -146,7 +146,8 @@ Limits of the gate result:
 - [x] Step 3: MID8 and LAST8, their expert checks, then the rules: both lose to M4, tie with each other (entry "Step 3 done, rules applied")
 - [x] Speed session C (moe-speed, `bba54e2`): done 2026-12-21, $7.29. The stack qualifies (C1, C2); FP8 scope shared-only at depth 16, everywhere at depth 24; depth 24 at the training batch 1.164x (stack, BF16)
 - [ ] Step 4a: MoE tuning in `/workspace/nanochat-tune`, run by a second session (entry "Step 4 approved; Step 4a set up")
-- [ ] User's review of the Stage 2c draft (controlled code changes to `nanochat/moe.py`), after Stage 1; decision needed before Stage 2 ends. Draft in `run_records/step4a_stage2c_draft.md` (local)
+- [x] Stage 2c draft: approved by the user with a $230 stop (2026-12-22); built and integrated as `50815e2`
+- [ ] Review of any Stage 2c variant the agent keeps, before Stage 3 runs it (approval file `run_records/step4a_approvals/stage2c_approved.txt`, by `moe.py` sha256)
 - [ ] Step 4b: 8-GPU setup check
 - [ ] Step 4c: the BF16 equal-time pair at speedrun length on 8 H100s
 - [ ] `tests/test_moe_tune.py`: the golden checksums were recorded on another machine; the 3 golden tests fail on the pod although the code matches the pin here
@@ -830,6 +831,31 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 
 - The user asked why the tuning agent can't change code in a controlled way, and asked for a protocol to review after Stage 1. Draft written: `run_records/step4a_stage2c_draft.md` (local, not committed). Not approved; nothing in the worktree changed.
 - In short: Stage 2c, at most 12 half-length trials after Stage 2. The agent may edit only `nanochat/moe.py` (router, balancing update, routed/shared mixing), behind one generic `--moe-variant` flag whose default is the pin's path. Before each trial the runner checks the changed files, the dense and default-MoE golden tests (values re-recorded on this pod), and a CPU smoke run. The same keep rule and guardrails apply. At most 2 code variants go to Stage 3, after the user reviews the diffs. About $25. Motivation: no setting reaches the router's own weights (router weight decay is 0), and the dead experts in edge layers.
+
+### 2026-12-22 06:20: Stage 2c approved and in place; stop $230
+
+- **User's decision:** approve Stage 2c as drafted, with budget option (a): the stop rises to $230. Built by this session and put in place without touching any running trial.
+- **How it was put in place:**
+  - Built on a side branch `moe-tune-2c` in a separate worktree; CPU tests ran at low priority.
+  - `moe-tune` was fast-forwarded to it in the tuning worktree at 06:06, after the last Stage 0 trial (`s0_dense_full`, a dense run) had started at 06:01. No Stage 0 trial ran on the new code, and the agent had made no commits.
+  - Commit and tag `step4a-2c-base`: `50815e2`, both pushed. The agent's permissions file was copied again. The side worktree was removed; the local branch `moe-tune-2c` is kept.
+- **What changed:**
+  - `--moe-variant` and `--moe-variant-args`, passed through `GPTConfig` to `MoE` and its router. A dense run refuses them.
+  - `VARIANTS` in `nanochat/moe.py`, empty. The empty name is the pin's code path.
+  - Runner:
+    - `--stage 2c` is accepted.
+    - A variant or a changed `moe.py` may run only in Stages 2c, 3 and 4. Stage 2c is capped at 12 trials, and Stage 3 at 2 variant configurations.
+    - In Stages 3 and 4, a variant runs only if its `moe.py` hash is in `run_records/step4a_approvals/stage2c_approved.txt` in this checkout, written after the user's review.
+    - A code gate runs before such trials, on CPU and uncharged. Only `moe.py` and `knobs.json` may differ from the tag, the tree must be clean (untracked files included), the dense and default-MoE golden tests must pass, and a CPU smoke trial with the knobs must run.
+  - Golden values re-recorded on the pod. `program.md`: Stage 2c, Stage 3 picks from 2c, $230. Allowlist: `Edit(nanochat/moe.py)`; every other file in `nanochat/` is denied.
+- **Tests on the pod** (CPU, GPU hidden, setuptools for the run): 18 pass.
+- **The gate, tested on a temporary branch** with a throwaway variant (branch since deleted):
+  - it refuses an uncommitted change;
+  - it passes a committed variant, in 4.1 minutes (golden tests and smoke trial);
+  - it refuses a committed `gpt.py` change;
+  - it fails a variant that alters the default path (the MoE golden and diagnostics tests catch it).
+- **The agent was told** and confirmed: it checked `50815e2`, and its reset base is now `50815e2`. It can't run `git tag`, even to read, so it used `git log --decorate`.
+- **Stage 0 so far:** `s0_moe_full_b` gave 0.852730 against 0.852752 for `full_a`, so the full-length threshold will be the 0.0005 floor. Both full-length MoE baselines have 2 dead or starved experts and pass the guardrails. Spend: $12.01 after 6 trials.
 
 ## Speed study
 
