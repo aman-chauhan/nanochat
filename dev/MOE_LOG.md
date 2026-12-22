@@ -816,7 +816,7 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 ### 2026-12-22 03:41: Step 4a check 1
 
 - Stage 0. 1 trial done, `s0_moe_half_a`: val_bpb 0.899952, guardrails PASS, no dead or starved experts, worst imbalance 1.747. `s0_moe_half_b` started at 03:39.
-- **Trials take longer than the protocol assumed.** Wall time was 22.9 min against about 17 (training 16.0 min at 1,147 ms per step; the rest is start-up, compilation and evaluation). It is under the 25-minute stop, so Stage 0 goes on. If every trial is about 1.35x the plan, Stages 0-2 cost about $145 instead of about $112, and the $170 stop may come before Stage 3 or 4 ends (estimate, from one trial).
+- **Trials take longer than the protocol assumed.** Wall time was 22.9 min against about 17 (training 16.0 min at 1,147 ms per step; the rest is start-up, compilation and evaluation). It is under the 25-minute stop, so Stage 0 goes on. If every trial is about 1.35x the plan, Stages 0-2 cost about $151 instead of about $112 and all stages about $193 instead of about $143, so the $170 stop would come during Stage 3 and Stage 4 would not run (estimate, from one trial).
 - Spend: runner $1.68. Pod time since the first trial started (03:12:40) is 0.48 h ($2.09). The difference is the 3.4 minutes between trials plus the running trial.
 - Disk: `/workspace` 126 of 373 GB (34%).
 
