@@ -11,7 +11,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 | Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $14.57 after Stage 0, 7 trials (06:37) |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running; runner's spend $27.52 after 15 trials, Stage 1 at 8 of 42 (09:37) |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -876,6 +876,26 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Stage 1** started at 06:38 (`s1_router_lr_0.0025` first). The agent runs it from a driver script in its own scratchpad. For each of the 42 trials, the script commits `knobs.json`, runs the trial, resets to the commit before it (`50815e2`) and sets status `screen`. It halts on two crashes in a row, a busy GPU, a refused trial or a foreign commit. So `moe-tune`'s HEAD is a short-lived trial commit while a trial runs. This session pushes `moe-tune` only when HEAD is a kept commit, because pushing a trial commit would make the next push non-fast-forward. Origin is at `50815e2`, the Stage 1 base.
 - **Spend:** runner $14.57 for 7 trials. Pod time since the first trial started (03:12:40) to Stage 0's end (06:36:14) is 3.39 h ($14.89), 2% above the runner.
 - **Disk:** 126 of 373 GB (34%).
+
+### 2026-12-22 09:37: Step 4a check 3, Stage 1 at 8 of 42
+
+- **Spend:** runner $27.52 over 15 trials (7 in Stage 0, 8 in Stage 1); the 16th (`s1_router_init_scale_2.0`) is running. Pod time since the first trial (03:12:40) is 6.41 h ($28.13), 2% above the runner.
+- **Stage 1 so far** (half length, threshold 0.0005, against 0.900037):
+
+  | Change | Delta | Verdict |
+  |---|---|---|
+  | `router_init_scale` 0.5 | -0.000479 | neutral |
+  | `router_init_scale` 0.1 | -0.000471 | neutral |
+  | `router_lr` 0.0025 | +0.000217 | neutral |
+  | `router_beta2` 0.99 | +0.000226 | neutral |
+  | `router_lr` 0.01 | +0.000991 | hurts |
+  | `router_beta1` 0.9 | +0.001166 | hurts |
+  | `router_beta1` 0.9, `beta2` 0.99 | +0.001246 | hurts |
+  | `router_lr` 0.02 | +0.003556 | hurts, guardrail FAIL |
+
+  Nothing helps yet. The two smaller router inits are just short of the threshold, so by the rule they're neutral.
+- **Disk:** 126 of 373 GB (34%). Watcher running. `moe-tune` not pushed: HEAD is a trial commit; origin stays at `50815e2`.
+- **Drafted for the user, not approved:** limit Stage 2 to 20 trials and raise Stage 2c to 30, with the same $230 stop. Widen 2c to the MoE layer's activation, normalization and weight init (two `gpt.py` hooks, MoE layers only), add a 1% parameter/FLOPs guardrail, and let the agent read arxiv papers. If approved, it switches in after Stage 1 (`run_records/step4a_rebalance_draft.md`).
 
 ## Speed study
 
