@@ -1084,6 +1084,16 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Speed session D:** `run_speed_D.sh` started at 22:50 in tmux `speedD`, on `step4-partb` `b276ff5`. The rounding check (determinism part: stack, port, port-exact) runs first.
 - **CPU tests alongside it:** the `step4-partb` test suite and base4's `test_moe_tune.py` run during the rounding check, with the GPU hidden. The timing parts wait for them to finish.
 
+### 2026-12-22 23:35: Speed session D, rounding check and CPU tests
+
+- **Rounding check** (determinism part, depth 16, 22:50-23:26, about $2.60; the part's own step timings ran under CPU load and are not used):
+  - **Deterministic training:** the pinned code repeats exactly. The stack, the port and `port-exact` have the same losses over 3 steps but not bit-identical weights. Session B found the same for its plain `exact` dispatch, now the default path: torch.compile fuses changed code differently. So no code change is bit-identical in compiled GPU training, `port-exact` included.
+  - **Fast path, 50 steps, against the pinned code's own spread** (weights 7.28e-02, loss 8.34e-03; the pass bar is 2x): the stack is 0.94x/0.63x, the port 1.14x/1.73x and `port-exact` 1.03x/1.57x. All three pass, so all three qualify under rule C2.
+- **CPU tests** (GPU hidden, during the rounding check):
+  - `step4-partb`: 137 pass and 10 skip, including the speed-bench tests that never finished before. The new `port-exact` test passes: bit-identical to the default path in eager CPU training.
+  - base4's `test_moe_tune.py`: 22 pass.
+- **Timing:** the Part B timing parts started at 23:33 with the machine otherwise quiet.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.51 h, $24.20.
