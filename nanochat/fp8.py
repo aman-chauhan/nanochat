@@ -192,6 +192,51 @@ class _Float8Matmul(torch.autograd.Function):
         return grad_input, grad_weight
 
 
+# Same three GEMMs as _Float8Matmul, with the weight-side work (scale, fp8 cast, column-major
+# copy) already done once per optimizer step by nanochat/weight_cache.py. Kept as a separate
+# class so that _Float8Matmul, the default path, is untouched.
+@torch._dynamo.allow_in_graph
+class _Float8MatmulCachedWeight(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, input_2d, weight, weight_fp8, weight_inv, weight_col):
+        # weight is only an input so that its gradient flows; its values are already in weight_fp8
+        input_fp8, input_inv = _to_fp8(input_2d, torch.float8_e4m3fn)
+        ctx.save_for_backward(input_fp8, input_inv, weight_col, weight_inv)
+        return torch._scaled_mm(
+            input_fp8,
+            weight_fp8.t(),
+            scale_a=input_inv,
+            scale_b=weight_inv,
+            out_dtype=input_2d.dtype,
+            use_fast_accum=True,
+        )
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        in_fp8, in_inv, w_col, w_inv = ctx.saved_tensors
+        go_fp8, go_inv = _to_fp8(grad_output, torch.float8_e5m2)
+        grad_input = torch._scaled_mm(
+            go_fp8,
+            w_col, # = _to_col_major(w_fp8), made once per step instead of once per micro-step
+            scale_a=go_inv,
+            scale_b=w_inv,
+            out_dtype=grad_output.dtype,
+            use_fast_accum=False,
+        )
+        go_T = go_fp8.t().contiguous()
+        in_col = _to_col_major(in_fp8)
+        grad_weight = torch._scaled_mm(
+            go_T,
+            in_col,
+            scale_a=go_inv,
+            scale_b=in_inv,
+            out_dtype=grad_output.dtype,
+            use_fast_accum=False,
+        )
+        return grad_input, grad_weight, None, None, None
+
+
 class Float8Linear(nn.Linear):
     """Drop-in nn.Linear replacement that does FP8 compute.
 
@@ -206,7 +251,11 @@ class Float8Linear(nn.Linear):
         # _scaled_mm only works on 2D tensors, so flatten batch dimensions
         orig_shape = input.shape
         input_2d = input.reshape(-1, orig_shape[-1])
-        output = _Float8Matmul.apply(input_2d, self.weight)
+        if getattr(self, "weight_fp8_cached", None) is not None: # nanochat/weight_cache.py
+            output = _Float8MatmulCachedWeight.apply(input_2d, self.weight, self.weight_fp8_cached,
+                                                     self.weight_fp8_inv_cached, self.weight_fp8_t_cached.t())
+        else:
+            output = _Float8Matmul.apply(input_2d, self.weight)
         output = output.reshape(*orig_shape[:-1], output.shape[-1])
         if self.bias is not None:
             output = output + self.bias.to(output.dtype)

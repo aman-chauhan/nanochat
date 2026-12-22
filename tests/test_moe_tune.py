@@ -37,6 +37,7 @@ def tiny(moe=True, **extra):
 
 
 def golden_run(moe, diag_path=None, **opt):
+    torch._dynamo.reset() # earlier tests in the same process can exhaust the recompile limit, and eager rounds differently
     m = tiny(moe)
     optimizer = m.setup_optimizer(**opt)
     diag = None
@@ -213,7 +214,7 @@ def test_protected_blocks_are_what_the_gate_compares():
     import scripts.moe_trial as mt
     text = open("nanochat/moe.py").read()
     blocks = mt.protected_blocks(text)
-    assert len(blocks) == 6 and all(b.rstrip().endswith("# <<< protected") for b in blocks)
+    assert len(blocks) == 7 and all(b.rstrip().endswith("# <<< protected") for b in blocks)
     seam = text.replace('        """Seam: the routed experts\' activation on the hidden rows (R, H). "" = relu^2."""\n        return relu2(h)',
                         '        if self.variant == "x":\n            return F.gelu(h)\n        return relu2(h)')
     assert seam != text and mt.protected_blocks(seam) == blocks # a seam edit passes

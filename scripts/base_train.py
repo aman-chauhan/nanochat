@@ -48,6 +48,7 @@ parser.add_argument("--data-seed", type=int, default=-1, help="shuffle the order
 # FP8 training
 parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU and torchao)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
+parser.add_argument("--cache-weights", type=str, default="off", choices=["off", "eager", "compiled"], help="convert weights (bf16 casts, FP8 quantization) once per optimizer step instead of every micro-step. Bit-identical when the refresh is compiled like the model; eager refresh is BF16-only. See nanochat/weight_cache.py")
 # Model architecture
 parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
 parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
@@ -90,6 +91,7 @@ parser.add_argument("--expert-wd-mult", type=float, default=1.0, help="MoE: rout
 parser.add_argument("--expert-momentum-scale", type=float, default=1.0, help="MoE: routed experts' Muon momentum is 1 - (1 - scheduled momentum) * this")
 parser.add_argument("--moe-variant", type=str, default="", help="MoE: Step 4a Stage 2c code variant, registered in nanochat/moe.py VARIANTS ('' = the pin's code path)")
 parser.add_argument("--moe-variant-args", type=str, default="{}", help="MoE: JSON object of the variant's arguments")
+parser.add_argument("--moe-fast", action="store_true", help="MoE: the Step 4 speed stack (fused combine, top-1 by argmax, router logits in the shared expert's matmul). Same model; outputs equal up to rounding. See nanochat/moe.py")
 parser.add_argument("--moe-diag-out", type=str, default="", help="MoE: write diagnostics (probe at each eval, gradients, final) to this JSONL file ('' = off)")
 parser.add_argument("--moe-diag-grad-every", type=int, default=100, help="MoE: gradient and update diagnostics every N steps")
 parser.add_argument("--router-lr", type=float, default=0.005, help="learning rate for the MoE router gate (Adam). Swept at d16: flat optimum around 0.0025-0.01, sharply worse >= 0.04")
@@ -107,12 +109,15 @@ parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
+if args.fp8 and args.cache_weights == "eager":
+    # The model is compiled, and torch.compile can round an FP8 scale differently from eager code
+    parser.error("--cache-weights=eager is BF16-only; with --fp8 use --cache-weights=compiled (see nanochat/weight_cache.py)")
 assert args.moe_last_n == -1 or 1 <= args.moe_last_n <= args.depth, f"--moe-last-n must be -1 or between 1 and --depth ({args.depth})"
 assert args.moe_last_n == -1 or args.num_experts > 0, "--moe-last-n needs --num-experts > 0"
 MOE_ONLY_DEFAULTS = dict(router_beta1=0.8, router_beta2=0.96, router_score="sigmoid", router_logit_scale=1.0, router_init_scale=1.0,
                          moe_routed_scale=1.0, expert_init_scale=0.4, shared_init_scale=0.4, moe_aux_coeff=0.0, moe_balance_rule="sign",
                          moe_balance_final_frac=1.0, expert_lr_mult=1.0, shared_lr_mult=1.0, expert_wd_mult=1.0, expert_momentum_scale=1.0,
-                         moe_variant="", moe_variant_args="{}")
+                         moe_variant="", moe_variant_args="{}", moe_fast=False)
 if args.num_experts == 0:
     changed = [k for k, v in MOE_ONLY_DEFAULTS.items() if getattr(args, k) != v]
     assert not changed, f"MoE-only settings changed for a dense model: {changed}"
@@ -186,7 +191,7 @@ def build_model_meta(depth):
         moe_router_score=args.router_score, moe_router_logit_scale=args.router_logit_scale, moe_router_init_scale=args.router_init_scale,
         moe_routed_scale=args.moe_routed_scale, moe_expert_init_scale=args.expert_init_scale,
         moe_shared_init_scale=args.shared_init_scale, moe_aux_coeff=args.moe_aux_coeff,
-        moe_variant=args.moe_variant, moe_variant_args=args.moe_variant_args,
+        moe_variant=args.moe_variant, moe_variant_args=args.moe_variant_args, moe_fast=args.moe_fast,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -293,6 +298,13 @@ def disable_fp8(model):
             setattr(parent, attr_name, fp8_module)
 
 # -----------------------------------------------------------------------------
+# Once-per-step weight conversions (after FP8 conversion, so the FP8 weights are cached as FP8)
+if args.cache_weights != "off":
+    from nanochat import weight_cache
+    num_cached, cache_bytes = weight_cache.enable(model, compile_refresh=args.cache_weights == "compiled")
+    print0(f"Weight cache ({args.cache_weights} refresh): {num_cached} weights, {cache_bytes / 2**30:.2f} GiB")
+
+# -----------------------------------------------------------------------------
 # Compile the model
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
@@ -382,6 +394,8 @@ optimizer = model.setup_optimizer(
 if resuming:
     optimizer.load_state_dict(optimizer_data)
     del optimizer_data
+if args.cache_weights != "off":
+    weight_cache.refresh_after_each_step(optimizer, orig_model)
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
@@ -490,6 +504,9 @@ while True:
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+        if args.cache_weights != "off":
+            stale = weight_cache.check_fresh(orig_model)
+            assert not stale, f"weight cache is stale at step {step}: {stale[:5]}"
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)

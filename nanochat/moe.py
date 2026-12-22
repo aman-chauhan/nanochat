@@ -16,9 +16,17 @@ Design choices, benchmarked in dev/moe_bench.py (d24 shapes, H100):
   Applying to the output gates linearly, like DeepSeekV3.
 - The score multiply runs in bf16. Scores are gates in (0,1); the fp32
   upcast/downcast round-trip tripled the memory traffic for no benefit.
+- Dispatch is an explicit row permutation (see Permute): its backward is the
+  inverse permutation, a plain gather, instead of autograd's accumulate-into-
+  zeros for x[index]. For top_k <= 2, values and gradients are bit-identical to
+  plain indexing, eager and compiled (tests/test_moe_permute.py on CPU;
+  scripts/moe_speed_bench.py checks it on GPU). With 3+ slots the order of
+  the per-token gradient sum can differ, so only up to rounding.
 - Combine is scatter-into-zeros + sum over K slots. This beat index_add_
   (atomics) by ~9% under torch.compile: scatter is a pure permutation (every
-  destination written once) and the K-way sum is a clean reduction.
+  destination written once) and the K-way sum is a clean reduction. It also
+  makes the gated expert output round to the compute dtype before the shared
+  expert is added, as in eager mode; a fusible gather would skip that rounding.
 - Load balancing is DeepSeekV3's auxiliary-loss-free bias nudging, batched
   across all layers into a single all_reduce with no CPU-GPU sync points.
 - Expert weights are 3D tensors (num_experts, hidden, dim). Muon's Polar
@@ -46,6 +54,10 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+
+from nanochat.fp8 import Float8Linear
+from nanochat.weight_cache import cast
+
 
 # Step 4a Stage 2c: code variants. Each entry maps a name to its arguments' allowed values: (low, high) for a
 # number, or a tuple of strings. The empty name is the study pin's code path, which must stay unchanged: a
@@ -85,8 +97,10 @@ def check_variant(name, args="{}"):
 class Linear(nn.Linear):
     """Same as gpt.py's Linear (duplicated here to avoid a circular import):
     master weights stay fp32, cast to the activation dtype in forward."""
+    CACHED_WEIGHTS = ("weight",)
+
     def forward(self, x):
-        return F.linear(x, self.weight.to(dtype=x.dtype))
+        return F.linear(x, cast(self, "weight", x.dtype))
 # <<< protected
 
 
@@ -109,6 +123,7 @@ class TopKRouter(nn.Module):
         self.score = score
         self.logit_scale = logit_scale
         # Load balancing state (persistent buffers => saved in checkpoints)
+        self.fast = False # set by MoE: the speed stack's top-1 selection
         self.register_buffer("expert_bias", torch.zeros(num_experts))
         self.register_buffer("tokens_per_expert_counter", torch.zeros(num_experts))
 
@@ -163,9 +178,35 @@ class TopKRouter(nn.Module):
     def select(self, biased_scores):
         """(T, K) indices of the selected experts. The speed stack replaces topk by argmax for top_k = 1."""
         # sorted=False: we don't care about the order of the K winners, skip the sort
+        if self.fast and self.top_k == 1:
+            # Speed stack (top1max): argmax documents first-index ties; topk's tie order is unspecified
+            return biased_scores.argmax(dim=-1, keepdim=True)
         _, selected_experts = torch.topk(biased_scores, k=self.top_k, dim=-1, sorted=False)
         return selected_experts
     # <<< protected
+
+
+# >>> protected: Permute
+class Permute(torch.autograd.Function):
+    """Reorder the rows of x: out = x[perm]. perm must be a permutation of all rows,
+    and inv_perm its inverse. The backward is grad[inv_perm], a plain gather, because
+    every row of x lands in exactly one row of out. Autograd's own backward for
+    x[perm] cannot assume that, so it accumulates into a zeroed buffer."""
+    @staticmethod
+    def forward(ctx, x, perm, inv_perm):
+        ctx.save_for_backward(inv_perm)
+        return x.index_select(0, perm)
+
+    @staticmethod
+    def backward(ctx, grad):
+        inv_perm, = ctx.saved_tensors
+        return grad.index_select(0, inv_perm), None, None
+
+# <<< protected
+
+
+def _is_fp8(module):
+    return isinstance(module, Float8Linear)
 
 
 def relu2(h):
@@ -218,6 +259,9 @@ def run_experts_for_loop(w_up, w_down, x, num_tokens_per_expert, act=relu2):
 
 class ExpertGroup(nn.Module):
     """N independent expert MLPs stored as stacked 3D weight tensors."""
+    CACHED_WEIGHTS = ("w_up", "w_down")
+    CAST_TO_BF16_ON_CUDA = True # grouped_mm is bf16-only
+
     def __init__(self, dim, expert_hidden_dim, num_experts):
         super().__init__()
         self.num_experts = num_experts
@@ -230,9 +274,13 @@ class ExpertGroup(nn.Module):
 
     # >>> protected: ExpertGroup.forward
     def forward(self, x, num_tokens_per_expert):
+        # The casts here are the ones the run_experts_* functions would make (theirs become no-ops),
+        # hoisted so nanochat/weight_cache.py can serve them once per step when its cache is on.
         if x.is_cuda:
-            return run_experts_grouped_mm(self.w_up, self.w_down, x, num_tokens_per_expert, self.act)
-        return run_experts_for_loop(self.w_up, self.w_down, x, num_tokens_per_expert, self.act)
+            w_up, w_down = cast(self, "w_up", torch.bfloat16), cast(self, "w_down", torch.bfloat16)
+            return run_experts_grouped_mm(w_up, w_down, x, num_tokens_per_expert, self.act)
+        w_up, w_down = cast(self, "w_up", x.dtype), cast(self, "w_down", x.dtype)
+        return run_experts_for_loop(w_up, w_down, x, num_tokens_per_expert, self.act)
     # <<< protected
 
 
@@ -281,6 +329,7 @@ class MoE(nn.Module):
         self.variant, self.variant_args = check_variant(config.moe_variant, config.moe_variant_args)
         for m in (self.router, self.experts, self.shared_expert):
             m.variant, m.variant_args = self.variant, self.variant_args
+        self.fast = self.router.fast = config.moe_fast # Step 4 speed stack (branch moe-speed, session C), see forward()
 
     def prenorm(self, x):
         """The norm in front of this layer, called by Block.forward. "" = the pin's RMSNorm (gpt.norm)."""
@@ -308,7 +357,16 @@ class MoE(nn.Module):
         # Route: each token picks its top-K experts
         use_aux = self.aux_coeff > 0 and self.training
         # >>> protected: MoE dispatch (route, permute, experts, combine; the speed stack replaces this block)
-        if use_aux:
+        shared_output = None
+        if self.fast and not _is_fp8(self.shared_expert.w_up):
+            # Speed stack (router_shared): the router's E logits come out of the shared expert's first matmul. Both
+            # read x_flat, so one GEMM of width hidden + E replaces two (and one for the input gradient). BF16 only.
+            se, r = self.shared_expert, self.router
+            hidden = se.w_up.weight.shape[0]
+            up = F.linear(x_flat, torch.cat([cast(se.w_up, "weight", x_flat.dtype), cast(r.gate, "weight", x_flat.dtype)]))
+            top_scores, selected_experts, num_tokens_per_expert, scores = r.route_logits(up[:, hidden:])
+            shared_output = se.w_down(se.act(up[:, :hidden]))
+        elif use_aux:
             top_scores, selected_experts, num_tokens_per_expert, scores = self.router.route(x_flat)
         else:
             top_scores, selected_experts, num_tokens_per_expert = self.router(x_flat)
@@ -316,18 +374,21 @@ class MoE(nn.Module):
         # Permute: sort the T*K (token, slot) assignments by expert id so each
         # expert's tokens form one contiguous block for grouped_mm.
         # stable=True keeps original token order within each expert's block.
-        token_indices_sorted = torch.argsort(selected_experts.view(-1), stable=True)  # (T*K,)
-        scores_sorted = top_scores.view(-1)[token_indices_sorted]                     # (T*K,)
+        # The flat index enumerates (token 0 slot 0), (token 0 slot 1), (token 1 slot 0), ...
+        order = torch.argsort(selected_experts.view(-1), stable=True)                 # (T*K,)
+        inverse = torch.empty_like(order)
+        inverse[order] = torch.arange(order.numel(), device=order.device)             # (T*K,)
+        scores_sorted = Permute.apply(top_scores.view(-1), order, inverse)            # (T*K,)
         if self.routed_scale != 1.0:
             scores_sorted = scores_sorted * self.routed_scale
-        # The flat index enumerates (token 0 slot 0), (token 0 slot 1), (token 1 slot 0), ...
-        # so integer-dividing by K recovers the original token id.
-        token_ids = token_indices_sorted // self.top_k                                # (T*K,)
-        routed_input = x_flat[token_ids]                                              # (T*K, D)
+        # One row per (token, slot), in that flat order. With K=1 this is x_flat itself.
+        x_slots = x_flat if self.top_k == 1 else x_flat.unsqueeze(1).expand(-1, self.top_k, -1).reshape(-1, D)
+        routed_input = Permute.apply(x_slots, order, inverse)                         # (T*K, D)
 
         # Shared expert: launched before the routed experts since it has no
         # data dependency on the routing — the kernels can overlap on the GPU
-        shared_output = self.shared_expert(x_flat)
+        if shared_output is None:
+            shared_output = self.shared_expert(x_flat)
 
         # Expert MLPs on the expert-sorted rows, gated by their scores on the way out
         routed_output = self.experts(routed_input, num_tokens_per_expert)  # (T*K, D)
@@ -336,11 +397,15 @@ class MoE(nn.Module):
 
         # Combine: un-permute the rows back to their original (token, slot)
         # positions in a zeros buffer, then sum the K contributions per token.
-        # (Not index_add_: every destination here is written exactly once, so this
-        # scatter + clean sum reduction beats atomics by ~9% compiled, see dev/moe_bench.py)
-        combined = torch.zeros(B * S * self.top_k, D, dtype=routed_output.dtype, device=routed_output.device)
-        combined[token_indices_sorted] = routed_output       # (T*K, D)
-        output = combined.view(B * S, self.top_k, D).sum(dim=1)  # (T, D)
+        # (Not a gather: see the module docstring on rounding.)
+        if self.fast:
+            # Speed stack (fused): the combine is the inverse permutation too. Equal up to rounding when compiled
+            combined = Permute.apply(routed_output, inverse, order)                  # (T*K, D)
+            output = combined if self.top_k == 1 else combined.view(B * S, self.top_k, D).sum(dim=1)
+        else:
+            combined = torch.zeros(B * S * self.top_k, D, dtype=routed_output.dtype, device=routed_output.device)
+            combined[order] = routed_output                          # (T*K, D)
+            output = combined.view(B * S, self.top_k, D).sum(dim=1)  # (T, D)
         # <<< protected
 
         output = self.mix(output, shared_output)
