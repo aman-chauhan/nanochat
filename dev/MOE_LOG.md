@@ -152,7 +152,7 @@ Limits of the gate result:
 - [ ] Step 4c: the BF16 equal-time pair at speedrun length on 8 H100s
 - [x] `tests/test_moe_tune.py` golden checksums re-recorded on the pod in `50815e2` (997dc75 gives the same values here)
 - [x] Stack adoption: **adopted for Step 4** (user, 2026-12-22), merged after Step 4a ends, with the kept variants; new Step 4 pin, rounding check and a depth-16 timing first, then 4b. Its top1max, router_shared and fused dispatch exist only in `scripts/moe_speed_bench.py` and must be ported into `moe.py`'s protected blocks
-- [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin). On `997dc75` it has 4 cases, all failing on the pod for the same reason; all 22 tests in `tests/test_step0.py` pass with the GPU hidden and setuptools added for the run
+- [ ] Fix `test_every_parameter_trains` on GPU machines (was to follow Step 2; `tests/` is under the pin). **Approved 2026-12-22: goes into the Step 4 pin commit with the stack merge** (test-only: force SDPA in the test, no optimizer compile). On `997dc75` it has 4 cases, all failing on the pod for the same reason; all 22 tests in `tests/test_step0.py` pass with the GPU hidden and setuptools added for the run
 - [ ] Exact resume: save the packing buffer in checkpoints (after the study)
 - [x] Section 9's wording in the proposal: back to "beyond normal rounding" (see Corrections)
 - [x] Download 300 shards and retrain the tokenizer
