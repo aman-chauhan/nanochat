@@ -8,7 +8,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | Step 4a (MoE tuning) set up in `/workspace/nanochat-tune` (`moe-tune`), run by a second Claude Code session; this session supervises and runs nothing on the GPU until it ends (03:10 UTC, 2026-12-22). Step 3 closed ($70.68) |
+| Current step | Step 4a (MoE tuning) set up in `/workspace/nanochat-tune` (`moe-tune`), run by a second Claude Code session; this session supervises and runs nothing on the GPU until it ends (03:01 UTC, 2026-12-22). Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c` (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner); 4b and 4c not yet priced |
 | GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: not started |
@@ -795,7 +795,7 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 | 29 | ` by` | 0.33% / 0.09% / 31% | `20` | 0.33% / 0.24% / 99% |
 | 30 | ` from` | 0.32% / 0.08% / 26% | ` from` | 0.32% / 0.23% / 74% |
 
-### 2026-12-22 03:10: Step 4 approved; Step 4a set up
+### 2026-12-22 03:01: Step 4 approved; Step 4a set up
 
 - **Step 4, approved by the user on 2026-12-21:** a BF16 equal-time pair at speedrun length (ratio 8, the record's own `base_train` command minus `--fp8`) on 8 H100s, dense vs MoE, with full CORE every 1,000-2,000 steps, so time to GPT-2's CORE (0.256525) is reported alongside equal-time val_bpb. Parts: 4a MoE tuning, 4b 8-GPU setup check, 4c the pair.
 - **Step 4a** is Section 9's learning job, changed with the user's approval: only MoE-only settings are tuned and dense gets no trials. Dense's settings were tuned upstream (two autoresearch rounds), and these settings have no dense counterpart. Staged search at depth 12 (half-length screen, full-length promotion), then confirmation at depth 16 against M1 (0.784864). About $150, stop at $170 (enforced by the runner). Protocol: `dev/autoresearch/program.md` on `moe-tune`.
