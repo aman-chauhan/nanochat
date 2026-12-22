@@ -146,6 +146,7 @@ Limits of the gate result:
 - [x] Step 3: MID8 and LAST8, their expert checks, then the rules: both lose to M4, tie with each other (entry "Step 3 done, rules applied")
 - [x] Speed session C (moe-speed, `bba54e2`): done 2026-12-21, $7.29. The stack qualifies (C1, C2); FP8 scope shared-only at depth 16, everywhere at depth 24; depth 24 at the training batch 1.164x (stack, BF16)
 - [ ] Step 4a: MoE tuning in `/workspace/nanochat-tune`, run by a second session (entry "Step 4 approved; Step 4a set up")
+- [ ] User's review of the Stage 2c draft (controlled code changes to `nanochat/moe.py`), after Stage 1; decision needed before Stage 2 ends. Draft in `run_records/step4a_stage2c_draft.md` (local)
 - [ ] Step 4b: 8-GPU setup check
 - [ ] Step 4c: the BF16 equal-time pair at speedrun length on 8 H100s
 - [ ] `tests/test_moe_tune.py`: the golden checksums were recorded on another machine; the 3 golden tests fail on the pod although the code matches the pin here
@@ -824,6 +825,11 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 
 - The user chose a higher stop after check 1's estimate (about $193 for all stages at 23-minute trials): $210, about 48 GPU-hours. With the user's approval, this session edited the tuning worktree for this one change: `BUDGET_USD` in `scripts/moe_trial.py` and the stop line in `program.md`, commit `1cba9ce` on `moe-tune`, pushed. The running trial (`s0_moe_half_b`) keeps the old value. Each trial starts a new runner process, so the next one uses $210.
 - The agent was told in its session and confirmed: it checked the diff, and from now on uses `1cba9ce` as the base for every `git reset --hard` to the pin, so the change can't be undone by a reset to `8fd932c`.
+
+### 2026-12-22 04:35: Step 4a, draft of a code stage
+
+- The user asked why the tuning agent can't change code in a controlled way, and asked for a protocol to review after Stage 1. Draft written: `run_records/step4a_stage2c_draft.md` (local, not committed). Not approved; nothing in the worktree changed.
+- In short: Stage 2c, at most 12 half-length trials after Stage 2. The agent may edit only `nanochat/moe.py` (router, balancing update, routed/shared mixing), behind one generic `--moe-variant` flag whose default is the pin's path. Before each trial the runner checks the changed files, the dense and default-MoE golden tests (values re-recorded on this pod), and a CPU smoke run. The same keep rule and guardrails apply. At most 2 code variants go to Stage 3, after the user reviews the diffs. About $25. Motivation: no setting reaches the router's own weights (router weight decay is 0), and the dead experts in edge layers.
 
 ## Speed study
 
