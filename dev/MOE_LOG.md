@@ -1049,6 +1049,15 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Reruns:** they run on the Stage 1 pin, like the rest of Stage 1. The agent resets to base4, not base3, after them.
 - **Step 4 branch:** `step4-stack` was cut from base3 and will take this change when the kept variants are merged.
 
+### 2026-12-22 21:55: Step 4 speed: the stack without its merged router matmul
+
+- **The user asked:** about the stack's inexactness, then approved a flag that leaves out the one piece that rounds differently: the router's logits taken from the shared expert's first matmul. No CPU-heavy work while trials run.
+- **The change:** `step4-partb` `b276ff5` adds `--moe-no-router-shared` (`GPTConfig.moe_router_shared`, default True), which keeps the router's own matmul under `--moe-fast`. The bench gets a `port-exact` variant.
+  - In the `partb` part it is timed against the port at depth 16 and depth 24.
+  - In the determinism part it is a candidate, checked for bit-identity with the pinned code.
+- **Not yet checked:** the code parses; the new test (`port-exact` bit-identical to the default path, eager, CPU) is written but not run. It runs during the pause with the other CPU tests.
+- **Pause plan:** `run_speed_D.sh` now checks out `b276ff5`, and the determinism part has 3 candidates: stack, port and `port-exact`. This adds about 20 minutes and $1.50 to the pause.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.51 h, $24.20.
