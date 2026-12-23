@@ -1115,6 +1115,33 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **CUDA graphs:** not debugged. The crash log ends at model setup.
 - **Next:** depth 24 at 524,288 tokens started at 00:18.
 
+### 2026-12-23 01:35: Speed session D, Part B at depth 24
+
+`partb` part, depth 24 at 524,288 tokens (micro-batch 8), weight cache (compiled), 2 processes each (00:18-01:27, about $5.00):
+
+| Version | ms | Spread | MoE/dense | vs port | Bar (1%) | Bit-identical to port (deterministic) |
+|---|---|---|---|---|---|---|
+| dense | 5133.7 | 0.7 | | | | |
+| bench stack | 6023.5 | 3.2 | 1.1733x | | | True |
+| port | 6023.9 | 0.8 | 1.1734x | | | |
+| port-exact | 6064.9 | 18.6 | 1.1814x | +41.0 | | False |
+| port + count sort | 5979.5 | 1.2 | 1.1648x | -44.4 | not met | True |
+| port + fused grad | 5897.3 | 4.7 | 1.1487x | -126.6 | **PASS** | False |
+| port + CUDA graphs | failed again: segfault (exit -11) after 68 s; its 3-step deterministic run worked | | | | | |
+| port + count sort + fused grad | 5860.6 | 8.8 | 1.1416x | -163.3 | **PASS** | True |
+
+- **Bit-identity is not a stable property here:**
+  - count sort is identical at depth 24 but not at 16;
+  - fused grad is identical at 16 but not at 24;
+  - CUDA graphs is identical at 16 but not at 24;
+  - count + fused grad is identical at both.
+
+  Losses are identical over 3 steps everywhere. This fits compiler fusion changing rounding when the graph changes, as with session B's `exact`. On CPU, count sort and fused grad are bit-identical to the port.
+- **Fused grad helps more at depth 24:** -126.6 ms (2.1%) against -5.5 at depth 16. With count sort, -163.3 ms (2.7%), taking MoE/dense from 1.173x to 1.142x. As the agent's STACK_IDEAS.md predicted, the gain grows with expert parameters times micro-steps.
+- **The merged router matmul** is worth 41 ms (0.7%) at depth 24.
+- **Depth 24 vs session C:** the stack reproduces session C's 6031.0 ms within 0.1%. Dense (5133.7) is 0.9% below C's 5180, perhaps the weight cache.
+- **CUDA graphs:** the step worker crashes within its first minute, during compile or warm-up, so the profiler is probably not the cause; not debugged. The agent estimated about 80 ms at depth 24.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.51 h, $24.20.
