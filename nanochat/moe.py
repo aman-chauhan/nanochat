@@ -57,7 +57,28 @@ import torch.nn.functional as F
 # is what the speed stack (branch moe-speed) replaces; it must stay exactly as at the code-gate tag, so kept
 # variants carry over to the stack unchanged. The runner checks that, and the dense and default-MoE golden tests,
 # before any trial with a changed moe.py.
-VARIANTS = {}
+VARIANTS = {
+    # default_vectors (Default MoE, 2504.12463): an unselected expert e adds dv_alpha * s_e * EMA(e's mean output)
+    # to the combine, so the router gets a gradient for every expert on every token (a buffer, no parameters)
+    "default_vectors": {"dv_alpha": (0.0, 2.0), "dv_beta": (0.5, 0.9999)},
+    # router_zloss (ST-MoE 2202.08906, OLMoE 2409.02060): z_coeff * mean(logit^2) ("sq") or mean(logsumexp^2) ("lse")
+    "router_zloss": {"z_coeff": (0.0, 0.1), "z_kind": ("sq", "lse")},
+    # gate_logit_norm (Skywork-MoE 2406.06563): sigmoid(gln_lam * standardized logits), per token
+    "gate_logit_norm": {"gln_lam": (0.25, 2.0)},
+    # router_wd: decoupled weight decay on the router's gate, applied in the balancing step (the router has none)
+    "router_wd": {"rwd": (0.0, 0.01)},
+    # expert_hidden_rmsnorm (DECO's NormSiLU, RMS part only): weight-free RMS norm of the hidden before relu^2
+    "expert_hidden_rmsnorm": {"hrms_scale": (0.25, 4.0), "hrms_where": ("routed", "both")},
+    # relu_p: relu(h)^p in place of relu^2
+    "relu_p": {"relu_p": (1.0, 3.0), "relu_where": ("routed", "both")},
+}
+# Which variants include each idea: a variant that builds on a kept idea lists it here too.
+DV = ("default_vectors",)
+ZL = ("router_zloss",)
+GLN = ("gate_logit_norm",)
+RWD = ("router_wd",)
+HRMS = ("expert_hidden_rmsnorm",)
+RELUP = ("relu_p",)
 
 
 def check_variant(name, args="{}"):
@@ -133,6 +154,13 @@ class TopKRouter(nn.Module):
         scores = logits                          # (T, E)
         if self.logit_scale != 1.0:
             scores = scores * self.logit_scale
+        if self.variant in ZL and self.training and torch.is_grad_enabled():
+            z = scores.float()
+            z = z.square() if self.variant_args.get("z_kind", "sq") == "sq" else torch.logsumexp(z, dim=-1).square()
+            self._v_zloss = z.mean()             # applied in MoE.mix
+        if self.variant in GLN:
+            z = scores.float()
+            scores = self.variant_args.get("gln_lam", 1.0) * (z - z.mean(-1, keepdim=True)) / (z.std(-1, keepdim=True) + 1e-6)
         if self.score == "softmax":
             return torch.softmax(scores.float(), dim=-1)
         return torch.sigmoid(scores.float())     # fp32: routing decisions are cheap (T*E) and tie-prone, keep them exact
@@ -148,6 +176,8 @@ class TopKRouter(nn.Module):
         biased_scores = scores + self.expert_bias
         selected_experts = self.select(biased_scores)  # (T, K)
         top_scores = scores.gather(dim=-1, index=selected_experts)  # (T, K)
+        if self.variant in DV:
+            self._v_scores, self._v_selected = scores, selected_experts  # for the default vectors in MoE.mix
         # Histogram of assignments, stays on GPU (no CPU sync); sums to T*K
         num_tokens_per_expert = torch.histc(
             selected_experts.float().view(-1),
@@ -171,6 +201,15 @@ class TopKRouter(nn.Module):
 def relu2(h):
     """The pin's expert activation, relu^2."""
     return F.relu(h).square()
+
+
+def variant_act(m, h):
+    """The activation of a variant (relu^2 for the pin), for ExpertGroup.act and SharedExpert.act."""
+    if m.variant in HRMS:
+        h = F.rms_norm(h, (h.size(-1),)) * m.variant_args.get("hrms_scale", 1.0)
+    if m.variant in RELUP:
+        return F.relu(h).pow(m.variant_args.get("relu_p", 2.0))
+    return relu2(h)
 
 
 # >>> protected: run_experts
@@ -226,7 +265,7 @@ class ExpertGroup(nn.Module):
 
     def act(self, h):
         """Seam: the routed experts' activation on the hidden rows (R, H). "" = relu^2."""
-        return relu2(h)
+        return variant_act(self, h)
 
     # >>> protected: ExpertGroup.forward
     def forward(self, x, num_tokens_per_expert):
@@ -246,6 +285,8 @@ class SharedExpert(nn.Module):
 
     def act(self, h):
         """Seam: the shared expert's activation on its hidden rows (T, H). "" = relu^2."""
+        if self.variant_args.get("hrms_where") == "both" or self.variant_args.get("relu_where") == "both":
+            return variant_act(self, h)
         return relu2(h)
 
     # >>> protected: SharedExpert.forward
@@ -288,17 +329,37 @@ class MoE(nn.Module):
 
     def init_variant(self, s):
         """Called by GPT.init_weights after this layer's default init (s = the attention init bound). "" = no change."""
-        pass
+        if self.variant in DV:  # EMA of each expert's mean output, (E, D); not saved in checkpoints
+            w = self.experts.w_up
+            self.register_buffer("dv_ema", torch.zeros(w.size(0), w.size(2), device=w.device), persistent=False)
 
     def observe(self, routed_output, num_tokens_per_expert):
         """Seam: sees the routed experts' outputs (R, D), expert-sorted and before gating, with the rows per
         expert (E,), e.g. to keep per-expert statistics in buffers. "" = nothing."""
-        pass
+        if self.variant in DV and self.training:
+            with torch.no_grad():
+                beta = self.variant_args.get("dv_beta", 0.95)
+                E = num_tokens_per_expert.size(0)
+                ends = torch.cumsum(num_tokens_per_expert, dim=0).long()                  # (E,)
+                rows = torch.arange(routed_output.size(0), device=ends.device)
+                expert_of_row = torch.searchsorted(ends, rows, right=True).clamp(max=E - 1)  # (R,)
+                sums = torch.zeros_like(self.dv_ema).index_add_(0, expert_of_row, routed_output.float())
+                n = num_tokens_per_expert.float().unsqueeze(-1)
+                ema = beta * self.dv_ema + (1 - beta) * sums / n.clamp(min=1)
+                self.dv_ema.copy_(torch.where(n > 0, ema, self.dv_ema))
 
     def mix(self, routed, shared):
         """Seam: the layer's output from the routed output (T, D; gated, summed over slots) and the shared
         expert's (T, D). "" = their sum."""
-        return routed + shared
+        out = routed + shared
+        if self.variant in DV:  # unselected experts' default vectors, weighted by their scores (gradient to the router)
+            r = self.router
+            unselected = r._v_scores.scatter(1, r._v_selected, 0.0)                      # (T, E) fp32
+            dv = unselected @ self.dv_ema * (self.variant_args.get("dv_alpha", 0.15) * self.routed_scale)
+            out = out + dv.to(out.dtype)
+        if self.variant in ZL and self.training and torch.is_grad_enabled():
+            out = AuxLoss.apply(out, self.router._v_zloss * self.variant_args.get("z_coeff", 1e-3))
+        return out
 
     def forward(self, x):
         # x: (B, S, D). Notation: T = B*S tokens, K = top_k, E = num_experts.
@@ -407,6 +468,8 @@ def update_expert_biases(routers, coeff=1e-3, rule="sign"):
     for i, router in enumerate(routers):
         router.expert_bias.copy_(biases[i])
         router.tokens_per_expert_counter.zero_()
+        if getattr(router, "variant", "") in RWD:  # decoupled weight decay on the gate, once per step
+            router.gate.weight.mul_(1 - router.variant_args.get("rwd", 1e-3))
 
 
 @torch.no_grad()
