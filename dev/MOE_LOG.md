@@ -76,7 +76,7 @@ The validity audit's short GPU use was not timed and is not included.
 
 **Training runs**
 
-Every finished run: one epoch, no resume, no crash, FA3 on, final `val_bpb` is the run's minimum, only the final checkpoint kept (M4b also keeps steps 4,000 and 6,000, either side of its expert's death).
+Every finished run: one epoch, no resume, no crash, FA3 on, final `val_bpb` is the run's minimum, only the final checkpoint kept (M4b's steps 4,000 and 6,000 were also kept until 2026-12-23).
 
 | Run | Model | Seed | Steps | Tokens | Training time (min) | Training time (h) | Final `val_bpb` | GPU-hours | Peak (GiB) | Last expert imbalance |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -138,7 +138,7 @@ Limits of the gate result:
 **Open items**
 
 - [x] LTb, and the decision rule for M4 vs LT: "M4 beats LT" stands
-- [x] When M4b's layer 1 expert 1 died: between steps 4,000 and 6,000 (checkpoints 4,000, 6,000 and 14,336 kept)
+- [x] When M4b's layer 1 expert 1 died: between steps 4,000 and 6,000 (checkpoints 4,000 and 6,000 deleted 2026-12-23 at the user's request; 14,336 kept)
 - [x] User's decision after M4b's expert check FAIL: keep M4b as it is and run LTb
 - [x] User's decision on Step 3: middle 8 and last 8 (2026-12-21)
 - [x] Possible third Step 3 run: the fixed rule named last 4; the user declined (2026-12-21). Step 3 closed at $70.68
@@ -1327,6 +1327,10 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - Muon stacked storage: saves 0.2% or less.
 - **To do before Step 4b:** merge this into the Step 4 pin after 4a, and time count sort and the fused gradient on top of port-exact; they were timed on the regular port (about 30 min of GPU).
 - **The user is arranging 8 H100s for 4b and 4c** (set on 2026-12-21). Not yet priced.
+
+### 2026-12-23 14:58: M4b intermediate checkpoints deleted (user)
+
+- At the user's request, M4b's step-4,000 and step-6,000 checkpoints (model, optimizer and meta files) were deleted. That freed 14.6 GB: `/workspace` went from 127 to 120 GB used. Every run now keeps only its final checkpoint.
 
 ## Speed study
 
