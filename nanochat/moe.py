@@ -69,16 +69,53 @@ VARIANTS = {
     "router_wd": {"rwd": (0.0, 0.01)},
     # expert_hidden_rmsnorm (DECO's NormSiLU, RMS part only): weight-free RMS norm of the hidden before relu^2
     "expert_hidden_rmsnorm": {"hrms_scale": (0.25, 4.0), "hrms_where": ("routed", "both")},
-    # relu_p: relu(h)^p in place of relu^2
-    "relu_p": {"relu_p": (1.0, 3.0), "relu_where": ("routed", "both")},
+    # relu_p: relu(h)^p in place of relu^2; relu_impl "mul" computes p = 2.5 as r * r * sqrt(r) and p = 3 as r * r * r
+    # (pow with a fractional power cost 2% step time at p = 2.5)
+    "relu_p": {"relu_p": (1.0, 3.0), "relu_where": ("routed", "both"), "relu_impl": ("pow", "mul")},
+    # router_wd + expert_hidden_rmsnorm together (the two first-pass near-misses)
+    "rwd_hrms": {"rwd": (0.0, 0.01), "hrms_scale": (0.25, 4.0), "hrms_where": ("routed", "both")},
+    # router_zero_init (MSSP): router gate re-initialized uniform(+-rzi * s), near zero, after the default init
+    "router_zero_init": {"rzi": (0.0, 0.05)},
+    # gate_floor: a selected expert's gate is gf + (1 - gf) * s, so no selected expert's output collapses to zero
+    "gate_floor": {"gf": (0.0, 0.5)},
+    # gate_revive: an expert whose mean gate over the step is below rev_thr gets +rev_step on a gate-only logit bias
+    # (a buffer; the selection is unchanged); above it the bias decays by rev_step toward 0
+    "gate_revive": {"rev_thr": (0.0, 0.9), "rev_step": (0.0, 0.1)},
+    # qb_balance (MSSP / EQB): the selection bias moves qb_rate of the way to the bias that gives every expert exactly
+    # K/E of the last micro-batch's tokens (a quantile of its margins), in place of the sign step
+    "qb_balance": {"qb_rate": (0.01, 1.0)},
+    # edge_bias_step: the first and last MoE layers' balancing steps are ebs_mult times the others' (OLMoE layer 0)
+    "edge_bias_step": {"ebs_mult": (1.0, 10.0)},
+    # bias_clamp / bias_decay: the selection bias is clamped to +-bclamp, or shrunk by (1 - bdecay), every step
+    "bias_clamp": {"bclamp": (0.005, 1.0)},
+    "bias_decay": {"bdecay": (0.0, 0.1)},
+    # routed_shared_norm: the routed output times (rms(shared) / rms(routed))^rsn_pow over the micro-batch, detached
+    "routed_shared_norm": {"rsn_pow": (0.0, 1.0)},
+    # w_down_init: nonzero w_down at init, uniform(+-wdi * s) (default init: zeros)
+    "w_down_init": {"wdi": (0.0, 1.0), "wdi_where": ("routed", "both")},
+    # act_fn: other weight-free activations; leaky_relu2 is l * |l| with l = leaky_relu(h, leak)
+    "act_fn": {"act": ("gelu", "silu", "leaky_relu2"), "leak": (0.0, 0.5), "act_where": ("routed", "both")},
+    # global_aux (Demons, 2501.11873): balance loss with f_i and P_i over the whole micro-batch, not per sequence
+    "global_aux": {"ga_coeff": (0.0, 0.01)},
 }
 # Which variants include each idea: a variant that builds on a kept idea lists it here too.
 DV = ("default_vectors",)
 ZL = ("router_zloss",)
 GLN = ("gate_logit_norm",)
-RWD = ("router_wd",)
-HRMS = ("expert_hidden_rmsnorm",)
+RWD = ("router_wd", "rwd_hrms")
+HRMS = ("expert_hidden_rmsnorm", "rwd_hrms")
 RELUP = ("relu_p",)
+RZI = ("router_zero_init",)
+GF = ("gate_floor",)
+REV = ("gate_revive",)
+QB = ("qb_balance",)
+EBS = ("edge_bias_step",)
+BCL = ("bias_clamp",)
+BDC = ("bias_decay",)
+RSN = ("routed_shared_norm",)
+WDI = ("w_down_init",)
+ACT = ("act_fn",)
+GA = ("global_aux",)
 
 
 def check_variant(name, args="{}"):
@@ -178,6 +215,18 @@ class TopKRouter(nn.Module):
         top_scores = scores.gather(dim=-1, index=selected_experts)  # (T, K)
         if self.variant in DV:
             self._v_scores, self._v_selected = scores, selected_experts  # for the default vectors in MoE.mix
+        if self.variant in REV:  # gate-only logit bias of each selected expert; mean gate per expert for the step
+            top_logits = (logits.float() * self.logit_scale).gather(dim=-1, index=selected_experts)
+            top_scores = torch.sigmoid(top_logits + self.v_gbias[selected_experts])
+            if self.training:
+                self.v_gsum.index_add_(0, selected_experts.view(-1), top_scores.detach().view(-1))
+        if self.variant in GF:
+            gf = self.variant_args.get("gf", 0.2)
+            top_scores = gf + (1 - gf) * top_scores
+        if self.variant in QB and self.training:
+            self._v_qb_scores = scores.detach()  # the last micro-batch's scores, for the bias in update_expert_biases
+        if self.variant in GA and self.training and torch.is_grad_enabled():
+            self._v_scores, self._v_selected = scores, selected_experts  # for the global balance loss in MoE.mix
         # Histogram of assignments, stays on GPU (no CPU sync); sums to T*K
         num_tokens_per_expert = torch.histc(
             selected_experts.float().view(-1),
@@ -208,7 +257,20 @@ def variant_act(m, h):
     if m.variant in HRMS:
         h = F.rms_norm(h, (h.size(-1),)) * m.variant_args.get("hrms_scale", 1.0)
     if m.variant in RELUP:
-        return F.relu(h).pow(m.variant_args.get("relu_p", 2.0))
+        p = m.variant_args.get("relu_p", 2.0)
+        if m.variant_args.get("relu_impl", "pow") == "mul" and p in (2.5, 3.0):
+            r = F.relu(h)
+            # clamp: sqrt's gradient is infinite at 0, and r * r is 0 there
+            return r * r * (r if p == 3.0 else r.clamp_min(1e-12).sqrt())
+        return F.relu(h).pow(p)
+    if m.variant in ACT:
+        act = m.variant_args.get("act", "gelu")
+        if act == "gelu":
+            return F.gelu(h)
+        if act == "silu":
+            return F.silu(h)
+        l = F.leaky_relu(h, m.variant_args.get("leak", 0.1))
+        return l * l.abs()
     return relu2(h)
 
 
@@ -285,7 +347,7 @@ class SharedExpert(nn.Module):
 
     def act(self, h):
         """Seam: the shared expert's activation on its hidden rows (T, H). "" = relu^2."""
-        if self.variant_args.get("hrms_where") == "both" or self.variant_args.get("relu_where") == "both":
+        if "both" in (self.variant_args.get("hrms_where"), self.variant_args.get("relu_where"), self.variant_args.get("act_where")):
             return variant_act(self, h)
         return relu2(h)
 
@@ -332,6 +394,18 @@ class MoE(nn.Module):
         if self.variant in DV:  # EMA of each expert's mean output, (E, D); not saved in checkpoints
             w = self.experts.w_up
             self.register_buffer("dv_ema", torch.zeros(w.size(0), w.size(2), device=w.device), persistent=False)
+        if self.variant in RZI:
+            a = self.variant_args.get("rzi", 1e-3) * s
+            torch.nn.init.uniform_(self.router.gate.weight, -a, a)
+        if self.variant in WDI:
+            a = self.variant_args.get("wdi", 0.1) * s
+            torch.nn.init.uniform_(self.experts.w_down, -a, a)
+            if self.variant_args.get("wdi_where", "routed") == "both":
+                torch.nn.init.uniform_(self.shared_expert.w_down.weight, -a, a)
+        if self.variant in REV:  # gate-only logit bias and the step's gate sums, (E,) each; not saved in checkpoints
+            E, dev = self.router.num_experts, self.router.expert_bias.device
+            self.router.register_buffer("v_gbias", torch.zeros(E, device=dev), persistent=False)
+            self.router.register_buffer("v_gsum", torch.zeros(E, device=dev), persistent=False)
 
     def observe(self, routed_output, num_tokens_per_expert):
         """Seam: sees the routed experts' outputs (R, D), expert-sorted and before gating, with the rows per
@@ -351,7 +425,19 @@ class MoE(nn.Module):
     def mix(self, routed, shared):
         """Seam: the layer's output from the routed output (T, D; gated, summed over slots) and the shared
         expert's (T, D). "" = their sum."""
+        if self.variant in RSN:  # pull the routed output's scale toward the shared expert's (micro-batch RMS, detached)
+            with torch.no_grad():
+                ratio = shared.float().square().mean().sqrt() / (routed.float().square().mean().sqrt() + 1e-6)
+                ratio = ratio.clamp(0.25, 4.0).pow(self.variant_args.get("rsn_pow", 0.5))
+            routed = routed * ratio.to(routed.dtype)
         out = routed + shared
+        if self.variant in GA and self.training and torch.is_grad_enabled():
+            r = self.router
+            s = r._v_scores                                                             # (T, E) fp32
+            T, E = s.shape
+            p = (s / s.sum(dim=-1, keepdim=True)).mean(dim=0)                            # (E,)
+            f = torch.zeros_like(s).scatter_(1, r._v_selected, 1.0).mean(dim=0) * (E / r.top_k)
+            out = AuxLoss.apply(out, (f * p).sum() * self.variant_args.get("ga_coeff", 1e-4))
         if self.variant in DV:  # unselected experts' default vectors, weighted by their scores (gradient to the router)
             r = self.router
             unselected = r._v_scores.scatter(1, r._v_selected, 0.0)                      # (T, E) fp32
@@ -458,18 +544,45 @@ def update_expert_biases(routers, coeff=1e-3, rule="sign"):
         dist.all_reduce(counters)  # sum token counts across ranks, one op for all layers
     mean_counts = counters.mean(dim=-1, keepdim=True)                       # (L, 1)
     biases = torch.stack([r.expert_bias for r in routers])                  # (L, E)
+    variant, vargs = getattr(routers[0], "variant", ""), getattr(routers[0], "variant_args", {})
+    old_biases = biases
     if rule == "sign":
         biases = biases + coeff * torch.sign(mean_counts - counters)
     elif rule == "proportional": # Step 4a option: step in proportion to the relative load error
         biases = biases + coeff * (mean_counts - counters) / mean_counts.clamp(min=1)
     else:
         raise ValueError(f"unknown balancing rule {rule}")
+    if variant in EBS:  # larger steps in the first and last MoE layers
+        mult = torch.ones(len(routers), 1, device=biases.device)
+        mult[0], mult[-1] = vargs.get("ebs_mult", 3.0), vargs.get("ebs_mult", 3.0)
+        biases = old_biases + (biases - old_biases) * mult
+    if variant in QB:  # quantile-balanced target bias from the last micro-batch's scores, in place of the step
+        rows = []
+        for i, r in enumerate(routers):
+            s, b = r._v_qb_scores, old_biases[i]                                # (T, E), (E,)
+            sb = s + b
+            top2 = sb.topk(2, dim=-1).values                                    # (T, 2)
+            other = torch.where(sb >= top2[:, :1], top2[:, 1:2], top2[:, :1])   # max over the other experts
+            k = max(1, int(round((1 - r.top_k / r.num_experts) * s.size(0))))
+            target = (other - s).kthvalue(k, dim=0).values                      # expert e wins iff b_e > other - s_e
+            rows.append(b + vargs.get("qb_rate", 0.5) * (target - b))
+        biases = torch.stack(rows)
     biases = biases - biases.mean(dim=-1, keepdim=True)  # center to prevent drift
+    if variant in BDC:
+        biases = biases * (1 - vargs.get("bdecay", 0.003))
+    if variant in BCL:
+        biases = biases.clamp(-vargs.get("bclamp", 0.1), vargs.get("bclamp", 0.1))
     for i, router in enumerate(routers):
         router.expert_bias.copy_(biases[i])
         router.tokens_per_expert_counter.zero_()
         if getattr(router, "variant", "") in RWD:  # decoupled weight decay on the gate, once per step
             router.gate.weight.mul_(1 - router.variant_args.get("rwd", 1e-3))
+        if getattr(router, "variant", "") in REV:  # raise the gate-only bias of experts whose mean gate is low
+            mean_gate = router.v_gsum / counters[i].clamp(min=1)
+            low = (mean_gate < router.variant_args.get("rev_thr", 0.4)) & (counters[i] > 0)
+            step = router.variant_args.get("rev_step", 0.01)
+            router.v_gbias.copy_((router.v_gbias + torch.where(low, step, -step)).clamp(min=0))
+            router.v_gsum.zero_()
 
 
 @torch.no_grad()
