@@ -1406,6 +1406,11 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - `518c874` (tag `step4a-2c-base7`, branch `moe-tune-2c`, on top of `3b9e9ff`): `BUDGET_USD` 250 -> 265, `CODE_BASE_TAG` base7; `program.md` Stage 2c item 7 (end when ideas run out, at 40 trials or $230), stop text, item 4's tag (said base2). `moe.py` unchanged; checked by compile only (trial running; the runner's code gate runs the golden tests before the next trial).
 - Second note typed to the agent: reset to base7 once `relu_p2.5` is discarded and treat it as the current best. The agent acknowledged.
 
+### 2026-12-23 20:25: Stage 2c, agent on base7
+
+- `relu_p2.5`: -0.003178 equal steps but 1171.12 ms (+2%), about -0.0018 equal time; discarded. The agent moved to base7 and queued 17 trials (new code variants first; the stage would reach about 25 trials, $171); the first is a faster relu^2.5 (`relu_impl` mul).
+- Third note to the agent (user): it can write new code in the seams; speed up variants that win at equal steps but lose on time, and target diagnosed problems without a paper.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 9.42 h, $41.36.
