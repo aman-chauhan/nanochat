@@ -1256,6 +1256,23 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Disk:** 127 GB of 373 GB used (34%). The watcher is running.
 - **Pushes:** `moe-tune`'s head is a trial commit, so the push sent the last kept commit, `50815e2`. It was already up to date.
 
+### 2026-12-23 09:37: Step 4a check
+
+- **Progress:** $97.80 spent, 57 trials. Stage 1 reruns: 8 of 12 done, and `expert_lr_mult` 2.0 is running. No STAGE, STOPPED or FINAL file.
+- **Reruns since the last check** (delta; step time; original in brackets): every step time is now 1,139-1,144 ms, against 1,154-1,184 ms when the tests were running.
+
+  | Rerun | Delta | Step | Guardrails |
+  |---|---|---|---|
+  | `expert_init_scale` 1.0 | -0.001908 (-0.001854) | 1141.1 ms (1158.8) | PASS |
+  | `shared_init_scale` 0.8 | -0.000514 (-0.000631) | 1140.9 ms (1160.8) | PASS |
+  | `shared_init_scale` 1.0 | -0.000207 (-0.000229) | 1142.4 ms (1184.5) | PASS; the original FAILed |
+  | `expert_lr_mult` 0.5 | +0.006996 (+0.006831) | 1144.2 ms (1165.7) | PASS |
+  | `expert_lr_mult` 1.5 | -0.001172 (-0.001295) | 1139.0 ms (1154.1) | PASS |
+
+- **Pod time:** 30.41 h, about $133.51. Spend is $114.96: the runner's $97.80 plus sessions D and E, $17.16. The gap is about $18.5, unchanged since the last check.
+- **Disk:** 34% used. The watcher is running.
+- **Pushes:** HEAD is a trial commit; the last kept commit, `50815e2`, was already up to date.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 9.42 h, $41.36.
