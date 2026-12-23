@@ -11,7 +11,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 | Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`); stop $250 in `3796182` (tag `step4a-2c-base4`; the agent moves to it after Stage 1 and the reruns) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 5.51 ($24.20; session C 1.66, $7.29; GQA probe 0.32, $1.41). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: paused 22:49 after Stage 1 (42 of 42), runner's spend $84.83 after 49 trials; stop raised to $250; 12 reruns after the speed checks. Speed session D (Step 4 stack checks): running since 22:50 |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 8.50 ($37.33; session C 1.66, $7.29; GQA probe 0.32, $1.41; session D 2.99, $13.13). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running again since 01:58, the 12 Stage 1 reruns (until about 06:40), then base4 and Stage 2; runner's spend $84.83 after 49 trials at the pause; stop $250 |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -1141,6 +1141,37 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **The merged router matmul** is worth 41 ms (0.7%) at depth 24.
 - **Depth 24 vs session C:** the stack reproduces session C's 6031.0 ms within 0.1%. Dense (5133.7) is 0.9% below C's 5180, perhaps the weight cache.
 - **CUDA graphs:** the step worker crashes within its first minute, during compile or warm-up, so the profiler is probably not the cause; not debugged. The agent estimated about 80 ms at depth 24.
+
+### 2026-12-23 02:00: Speed session D done; Step 4a resumed with the 12 reruns
+
+- **Session D:** `run_speed_D.sh`, 22:50-01:50, 2.99 GPU-hours, $13.13.
+  - Part A: rounding check plus the d12 trial plus tests, about $4.80 of the $6 limit.
+  - Part B: 23:33-01:27, $8.30 of the $18 limit.
+- **The stack's d12 half trial** (`--moe-fast --cache-weights=compiled`, the runner's command):
+
+  | | Stack | Baseline |
+  |---|---|---|
+  | val_bpb | **0.899908** | 0.900037 (delta -0.000129, within the 0.0005 threshold) |
+  | Median step | **1075.8 ms** | 1148 ms (6.3% faster) |
+  | Training time | 15.05 min | 16.03 min |
+  | val curve (steps 210/420/630) | 1.0939 / 0.9934 / 0.9314 | 1.0971 / 0.9940 / 0.9313 |
+
+- **GPU-visible tests:**
+  - `test_step0` passes, including the approved `test_every_parameter_trains` fix.
+  - `test_moe_stack` failed 5 tests, all from the test environment:
+    - FlashAttention 3 was called on the tests' CPU models;
+    - the eager subprocess compiled the optimizer without setuptools;
+    - one test's `monkeypatch.undo()` undid the SDPA patch.
+  - Fixed in `1a22835` and `d783b56`, test files only. With the GPU visible, 28 pass and 1 is skipped (the compiled CPU check, which needs setuptools); on CPU, 7 pass.
+- **Cleanup:** the trial's checkpoint was deleted.
+- **Speed-session conclusions, for the Step 4 pin (the user decides):**
+  - **The port is safe to adopt.** It is bit-identical to the bench stack on the GPU, passes the rounding check (1.14x/1.73x of the pin's spread) and matches the baseline's val_bpb at d12. It runs 6.3% faster at d12, 1.113x MoE/dense at d16 and 1.173x at d24.
+  - **`port-exact`** (no merged router matmul) is not bit-identical either: no compiled change is. It passes the rounding check and costs 13 ms (d16) to 41 ms (d24), about 0.7%.
+  - **Fused grad + count sort** passes the timing bar at d24 (-163 ms, 2.7%; MoE/dense 1.173x to 1.142x) but not at d16 (-3 ms). Losses match exactly; bit-identical on CPU and in deterministic GPU training at both depths.
+  - **CUDA graphs** crash; not debugged.
+- **Step 4a resumed at 01:58.** The agent got the rerun list, the `moe_balance_coeff` correction and the switch to base4. It started `s1_router_score_softmax_rerun`.
+  - Deleting files is blocked for the agent, so it added a RESUMED line to PAUSED.md instead.
+  - After the reruns: base4, STAGE_1.md, `s0_moe_half_base4`, then Stage 2.
 
 ## Speed study
 
