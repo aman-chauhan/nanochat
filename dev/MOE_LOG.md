@@ -8,7 +8,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | **Step 4a (MoE tuning) running, Stage 2 from 10:59, 2026-12-23**; since 14:40 on base6 (`8866616`): Stage 2 keeps on the equal-step delta (user). Current best `expert_init_scale` 1.0; paper reading ended. Stage 1 since 06:38 in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
+| Current step | **Step 4a (MoE tuning) running, Stage 2c from 17:20, 2026-12-23** on base6. Stage 2 best `s2_j7` (`405a69c`): `expert_init_scale` 1.0, `expert_wd_mult` 2.0, `router_logit_scale` 0.5, `moe_balance_final_frac` 0.1 (equal-step -0.002411, equal-time -0.002815). The supervisor reviews kept Stage 2c variants for the user. Stage 1 since 06:38 in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`); stop $250 in `3796182` (tag `step4a-2c-base4`); tests pass with or without a GPU in `bd73e92` (tag `step4a-2c-base5`); Stage 2 equal-step keep rule in `8866616` (tag `step4a-2c-base6`, on top of `s2_g1`) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). Speed session E (Muon stacked storage, during Step 4a pause 2, 2026-12-23), about $4.50 (done, $4.03). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
 | GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 9.42 ($41.36; session C 1.66, $7.29; GQA probe 0.32, $1.41; session D 2.99, $13.13; session E 0.92, $4.03). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: paused 03:05 after 3 of 12 reruns, runner's spend $89.73 after 52 trials; second pause for tests on CPU and GPU and Muon stacked storage (user); stop $250 |
@@ -1368,6 +1368,25 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Estimate** (STACK_IDEAS #1): about 8% faster MoE steps at depth 24, and the MoE / dense gap about 4.6% smaller. The GQA probe showed the same direction (MoE -8.0%, dense -3.4%).
 - **The total batch (524,288) stays fixed:** it is a learning setting.
 - **Decided:** free the memory as part of the pin build, after 4a. Then check speed and exactness on the GPU. Any candidate that changes `gpt.py` (dense) goes to the user first.
+
+### 2026-12-23 17:20: Stage 2 done, STAGE_2.md
+
+- **Stage 2:** 17 of 20 trials. Spend: $131.71 of $250. The agent stopped 3 early to keep budget for 2c, 3 and 4.
+- **Best:** `s2_j7` (`405a69c`), with val_bpb 0.897626 (equal-step -0.002411, equal-time -0.002815). Its settings:
+  - `expert_init_scale` 1.0;
+  - `expert_wd_mult` 2.0;
+  - `router_logit_scale` 0.5;
+  - `moe_balance_final_frac` 0.1.
+- **How it got there:**
+  - Of Stage 1's five helpers, only `expert_init_scale` 1.0 survived. `expert_lr_mult` and `moe_routed_scale` now hurt (they overshoot with the larger init), and `shared_init_scale` 0.8 hurts.
+  - The other three settings were neutral alone. Their small gains added up, and `j7` cleared the threshold by 0.00003.
+  - The agent flags that margin as well inside the noise: same-seed spread 0.000156; reruns moved up to 0.00017. Stage 3's full-length runs are the real test.
+- **Two extra trials, at the user's suggestion to the agent:** `expert_wd_mult` 3.0 hurts (+0.00095), and `router_logit_scale` 0.35 is neutral (+0.00030). So 2.0 and 0.5 stand.
+- **Guardrails:** all passed. `j7` has the highest worst-layer imbalance, 2.065 against the cap 2.62.
+  - The larger expert init removed the pin's near-dead layer-0 expert: its lowest mean gate rose from 0.11 to 0.33.
+  - The last layer's routed / shared ratio stays low (0.44). Stage 2c targets this.
+- **Stage 2c:** it keeps on the equal-time delta, so the bar is -0.003315. Under program.md the agent goes on without review; the supervisor reviews kept variants while it works, and the user decides on adoption.
+- **Pushes:** `moe-tune` at `405a69c` (up to date). The watcher was re-armed.
 
 ## Speed study
 
