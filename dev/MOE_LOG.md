@@ -1349,6 +1349,19 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Disk:** 113 GB used (31%). The watcher is running.
 - **Pushes:** `moe-tune` stays at `8866616` (base6, the current best's commit). Already up to date.
 
+### 2026-12-23 16:05: Held-out val_bpb added to Step 4c (user)
+
+- **The question (user):** 4a tunes MoE's settings on the same validation shard and tokens that Step 4c reports val_bpb on.
+  - It does: the last shard, fixed, and base_train's 80 x 524,288 tokens.
+  - The likely bias is small: a large shard, and fresh runs at another size. But it only favours MoE, since dense was not tuned here. CORE is already held out.
+- **Decided:** after 4c, score both final checkpoints on one training shard that neither run read. Report it next to the usual val_bpb. PROPOSAL Step 4c updated.
+- **`scripts/heldout_eval.py`**, on `step4-partb` (`a96dda3`), for the Step 4 pin:
+  - It uses base_train's val loader and `evaluate_bpb`, pointed at the chosen shard.
+  - It refuses a shard any given run read, using each checkpoint's data seed and loader position.
+  - Checked on the study's checkpoint metadata, loading no model: D1, M1, M4, DT, LT and M4b read 43-196 shards, and 47 shards remain unread by all six (up to `shard_00299`).
+  - A full GPU run waits for a free GPU (at the pin build).
+- **Caveat:** if a 4c run reads every training shard (a second epoch), no shard is held out, and the script stops. To check when 4c is priced.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 9.42 h, $41.36.
