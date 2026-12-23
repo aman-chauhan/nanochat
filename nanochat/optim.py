@@ -169,6 +169,54 @@ def muon_step_fused(
 # Single GPU version of the MuonAdamW optimizer.
 # Used mostly for reference, debugging and testing.
 
+
+# -----------------------------------------------------------------------------
+# Persistent stacked storage for Muon groups (Step 4 speed, opt-in: base_train --muon-stacked)
+#
+# Each Muon step stacks a group's gradients and parameters into new tensors and copies the parameters back
+# afterwards: 24 bytes per parameter per step. With stacked storage the parameters are views of one tensor per
+# group, and their gradients accumulate straight into one buffer per group, so the step runs on those tensors and
+# nothing is stacked or copied back. Bit-identical: muon_step_fused sees the same values and layout, and the
+# gradient buffer starts each step at -0.0, the additive identity (autograd's first micro-step stores the gradient,
+# later ones add in place; -0.0 + g == g for every g, including -0.0). Routed-expert main-gradient buffers
+# (weight_cache fused_grad) move into the group's buffer too.
+
+def _stack_group(params, rows, main_grads):
+    """Make params views of a new (rows, *shape) tensor; return it and a gradient buffer of the same shape, padded
+    rows zero. main_grads: {param: (module, buffer name)} for weight_cache's fused_grad buffers, re-homed as views."""
+    p0 = params[0]
+    stacked = torch.zeros(rows, *p0.shape, dtype=p0.dtype, device=p0.device)
+    grads = torch.zeros_like(stacked)
+    grads[:len(params)].fill_(-0.0)
+    for i, p in enumerate(params):
+        stacked[i].copy_(p.detach())
+        p.data = stacked[i]
+        if p in main_grads:
+            module, name = main_grads[p]
+            grads[i].copy_(getattr(module, name))
+            module.register_buffer(name, grads[i], persistent=False)
+            p._main_grad = getattr(module, name)
+    return stacked, grads
+
+
+def _attach_stacked_grads(stacked_groups, main_grads):
+    """After zero_grad(set_to_none=True): reset each buffer to -0.0 and make it the parameters' .grad again.
+    fused_grad weights are skipped: weight_cache attaches their (re-homed) buffers itself before the step."""
+    for params, _, grads in stacked_groups:
+        grads[:len(params)].fill_(-0.0)
+        for i, p in enumerate(params):
+            if p not in main_grads:
+                p.grad = grads[i] # no other reference to this view, so autograd accumulates into it in place
+
+
+def _grads_are_views(params, grads):
+    return all(p.grad is not None and p.grad.data_ptr() == grads[i].data_ptr() for i, p in enumerate(params))
+
+
+def _main_grad_map(model):
+    return {w: (m, n) for w, m, n in getattr(model, "_main_grads", [])} if model is not None else {}
+
+
 class MuonAdamW(torch.optim.Optimizer):
     """
     Combined optimizer: Muon for 2D matrix params, AdamW for others, single GPU version.
@@ -210,6 +258,21 @@ class MuonAdamW(torch.optim.Optimizer):
         self._muon_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self._stacked = {} # id(group params list) -> (params, stacked params, stacked grads); see use_stacked_storage
+        self.stacked_misses = 0 # steps that found a gradient outside its buffer (correct, but stacked again)
+
+    def use_stacked_storage(self, model=None):
+        """Opt-in (--muon-stacked): persistent stacked storage for the Muon groups. Call once, before the first
+        forward; then call attach_stacked_grads() after every zero_grad(set_to_none=True)."""
+        self._main_grads = _main_grad_map(model)
+        for group in self.param_groups:
+            if group['kind'] == 'muon' and group['params']:
+                params = group['params']
+                self._stacked[id(params)] = (params, *_stack_group(params, len(params), self._main_grads))
+        self.attach_stacked_grads()
+
+    def attach_stacked_grads(self):
+        _attach_stacked_grads(self._stacked.values(), getattr(self, "_main_grads", {}))
 
     def _step_adamw(self, group: dict) -> None:
         """
@@ -279,8 +342,15 @@ class MuonAdamW(torch.optim.Optimizer):
         red_dim = -1 if shape[-2] >= shape[-1] else -2
 
         # Stack grads and params (NOTE: this assumes all params have the same shape)
-        stacked_grads = torch.stack([p.grad for p in params])
-        stacked_params = torch.stack(params)
+        stacked = self._stacked.get(id(params))
+        if stacked is not None: # persistent storage: the params are views of stacked_params already
+            stacked_params, stacked_grads = stacked[1], stacked[2]
+            if not _grads_are_views(params, stacked_grads):
+                self.stacked_misses += 1
+                stacked_grads = torch.stack([p.grad for p in params])
+        else:
+            stacked_grads = torch.stack([p.grad for p in params])
+            stacked_params = torch.stack(params)
 
         # Fill all the 0-D tensors with current values
         self._muon_momentum_t.fill_(group["momentum"])
@@ -303,7 +373,8 @@ class MuonAdamW(torch.optim.Optimizer):
         )
 
         # Copy back to original params
-        torch._foreach_copy_(params, list(stacked_params.unbind(0)))
+        if stacked is None:
+            torch._foreach_copy_(params, list(stacked_params.unbind(0)))
 
     @torch.no_grad()
     def step(self):
@@ -390,6 +461,23 @@ class DistMuonAdamW(torch.optim.Optimizer):
         self._muon_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self._stacked = {} # id(group params list) -> (params, stacked params, stacked grads), rows padded to the ranks
+        self.stacked_misses = 0
+
+    def use_stacked_storage(self, model=None):
+        """As MuonAdamW.use_stacked_storage, with rows padded to a multiple of the world size: the reduce_scatter
+        reads the gradient buffer directly and the all_gather writes the parameters in place."""
+        world_size = dist.get_world_size()
+        self._main_grads = _main_grad_map(model)
+        for group in self.param_groups:
+            if group['kind'] == 'muon' and group['params']:
+                params = group['params']
+                rows = (len(params) + world_size - 1) // world_size * world_size
+                self._stacked[id(params)] = (params, *_stack_group(params, rows, self._main_grads))
+        self.attach_stacked_grads()
+
+    def attach_stacked_grads(self):
+        _attach_stacked_grads(self._stacked.values(), getattr(self, "_main_grads", {}))
 
     def _reduce_adamw(self, group: dict, world_size: int) -> dict:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
@@ -418,11 +506,16 @@ class DistMuonAdamW(torch.optim.Optimizer):
         shape, device, dtype = p.shape, p.device, p.dtype
 
         # Stack grads and zero-pad to padded_num_params
-        grad_stack = torch.stack([p.grad for p in params])
-        stacked_grads = torch.empty(padded_num_params, *shape, dtype=dtype, device=device)
-        stacked_grads[:len(params)].copy_(grad_stack)
-        if len(params) < padded_num_params:
-            stacked_grads[len(params):].zero_()
+        stacked = self._stacked.get(id(params))
+        if stacked is not None and _grads_are_views(params, stacked[2]):
+            stacked_grads = stacked[2] # persistent storage: the grads are views of it, padded rows zero
+        else:
+            self.stacked_misses += stacked is not None
+            grad_stack = torch.stack([p.grad for p in params])
+            stacked_grads = torch.empty(padded_num_params, *shape, dtype=dtype, device=device)
+            stacked_grads[:len(params)].copy_(grad_stack)
+            if len(params) < padded_num_params:
+                stacked_grads[len(params):].zero_()
 
         # Reduce_scatter to get this rank's chunk
         grad_chunk = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
@@ -496,6 +589,25 @@ class DistMuonAdamW(torch.optim.Optimizer):
                 state_shape = (chunk_size, *shape[:-2], 1, shape[-1])
             state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
         red_dim = -1 if shape[-2] >= shape[-1] else -2
+
+        stacked = self._stacked.get(id(params))
+        if stacked is not None: # persistent storage: update this rank's rows of the params in place, gather in place
+            all_params = stacked[1]
+            updated_params = all_params[rank * chunk_size:(rank + 1) * chunk_size] # padded rows stay zero
+            if num_owned > 0:
+                self._muon_momentum_t.fill_(group["momentum"])
+                self._muon_beta2_t.fill_(group["beta2"])
+                self._muon_lr_t.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5)
+                self._muon_wd_t.fill_(group["weight_decay"])
+                muon_step_fused(
+                    grad_chunk[:num_owned], updated_params[:num_owned],
+                    state["momentum_buffer"][:num_owned], state["second_momentum_buffer"][:num_owned],
+                    self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
+                    group["ns_steps"], red_dim,
+                )
+            future = dist.all_gather_into_tensor(all_params, updated_params, async_op=True).get_future()
+            gather_list.append(dict(future=future, stacked_params=all_params, params=None))
+            return
 
         # Build output buffer for all_gather
         updated_params = torch.empty(chunk_size, *shape, dtype=dtype, device=device)

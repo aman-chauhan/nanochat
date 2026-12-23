@@ -12,13 +12,6 @@ from nanochat.gpt import GPT, GPTConfig
 from nanochat.moe import MoE, TopKRouter
 
 
-@pytest.fixture(autouse=True)
-def sdpa(monkeypatch):
-    # CPU models: with a GPU visible, Flash Attention 3 loads and would be called on CPU tensors (as in test_step0)
-    import nanochat.flash_attention as fa
-    monkeypatch.setattr(fa, "USE_FA3", False)
-
-
 def tiny(**extra):
     torch.manual_seed(0)
     cfg = GPTConfig(sequence_len=32, vocab_size=256, n_layer=2, n_head=2, n_kv_head=2, n_embd=128, num_experts=4, top_k=1, **extra)
@@ -43,7 +36,7 @@ def test_port_equals_the_bench_stack(monkeypatch):
     monkeypatch.setattr(MoE, "forward", bench.stack_forward)
     monkeypatch.setattr(TopKRouter, "forward", bench.router_top1max)
     want = run(tiny())
-    monkeypatch.setattr(MoE, "forward", forwards[0]) # not undo(): that would also undo the sdpa fixture
+    monkeypatch.setattr(MoE, "forward", forwards[0]) # not undo(): that would also undo conftest's setup
     monkeypatch.setattr(TopKRouter, "forward", forwards[1])
     got = run(tiny(moe_fast=True))
     assert torch.equal(got[0], want[0])
@@ -106,4 +99,70 @@ def test_part_b_ideas_are_bit_identical(mode):
     r = subprocess.run([sys.executable, "tests/partb_exactness.py", mode], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr[-2000:]
     line = [l for l in r.stdout.splitlines() if l.startswith("compiled=")][0]
-    assert "count_sort identical=True" in line and "fused_grad identical=True" in line, line
+    for name in ("count_sort", "fused_grad", "muon_stacked", "all_three", "dense_stacked"):
+        assert f"{name} identical=True" in line, line
+
+
+def test_moe_diag_reads_fused_grad_buffers():
+    # moe_diag reads gradient norms before the optimizer step, when fused_grad's buffers are not yet the weights' .grad
+    from nanochat.moe_diag import _grad
+    p = torch.nn.Parameter(torch.zeros(2))
+    assert _grad(p) is None
+    p._main_grad = torch.ones(2)
+    assert _grad(p) is p._main_grad
+    p.grad = torch.full((2,), 3.0)
+    assert _grad(p) is p.grad
+
+
+def _dist_train(device, stacked, steps=2, accum=2):
+    from nanochat.optim import DistMuonAdamW
+    m = tiny()
+    m.to(device)
+    opt = m.setup_optimizer()
+    assert isinstance(opt, DistMuonAdamW)
+    if stacked:
+        opt.use_stacked_storage(m)
+    g = torch.Generator().manual_seed(1)
+    for _ in range(steps):
+        for _ in range(accum):
+            x, y = torch.randint(0, 256, (4, 32), generator=g).to(device), torch.randint(0, 256, (4, 32), generator=g).to(device)
+            (m(x, y) / accum).backward()
+        opt.step()
+        m.zero_grad(set_to_none=True)
+        if stacked:
+            opt.attach_stacked_grads()
+    assert opt.stacked_misses == 0
+    return [p.detach().cpu().clone() for p in m.parameters()]
+
+
+@pytest.mark.parametrize("backend", ["gloo", "nccl"])
+def test_dist_muon_stacked_storage_is_bit_identical(backend, monkeypatch):
+    # DistMuonAdamW with one rank: the stacked path (reduce_scatter from the grad buffer, all_gather in place into the
+    # params) gives exactly the default path's weights. gloo on CPU, nccl on a GPU.
+    import socket
+    import torch.distributed as dist
+    if backend == "nccl" and not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    device = "cuda" if backend == "nccl" else "cpu"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    for k, v in dict(RANK="0", WORLD_SIZE="1", LOCAL_RANK="0", MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port)).items():
+        monkeypatch.setenv(k, v)
+    if device == "cuda":
+        torch.cuda.set_device(0)
+        # compile the GPU kernels in this process: the compiler's worker processes inherit conftest's
+        # CUDA_VISIBLE_DEVICES="" and find no GPU
+        monkeypatch.setattr(torch._inductor.config, "compile_threads", 1)
+    dist.init_process_group(backend, rank=0, world_size=1)
+    try:
+        try:
+            want = _dist_train(device, stacked=False)
+        except RuntimeError as e:
+            if backend == "gloo":
+                pytest.skip(f"gloo lacks an op DistMuonAdamW uses: {str(e)[:120]}")
+            raise
+        got = _dist_train(device, stacked=True)
+    finally:
+        dist.destroy_process_group()
+    assert all(torch.equal(a, b) for a, b in zip(want, got))

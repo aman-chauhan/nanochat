@@ -101,7 +101,8 @@ def model_shape(depth):
 
 
 def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off", rep=0, device_batch_size=None,
-           deterministic=False, tokens_per_step=None, kv_heads=None, count_sort=False, fused_grad=False, compile_mode="default"):
+           deterministic=False, tokens_per_step=None, kv_heads=None, count_sort=False, fused_grad=False, compile_mode="default",
+           muon_stacked=False):
     """One training configuration for a worker. fp8: "none", "all" (base_train --fp8), or a comma list of
     FP8_SCOPES to convert only those Linear layers. rep numbers repeat processes. tokens_per_step sets the
     micro-steps (accum); by default it is ACCUM micro-steps of the device batch."""
@@ -116,7 +117,8 @@ def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off"
     assert n_head % kv == 0, f"{kv} key/value heads don't divide {n_head} heads"
     return dict(variant=variant, depth=depth, fp8=fp8, fp8_experts=fp8_experts, cache=cache, rep=rep,
                 device_batch_size=dbs, warmup=d["warmup"], timed=d["timed"], deterministic=deterministic,
-                accum=tokens // micro, kv_heads=kv, count_sort=count_sort, fused_grad=fused_grad, compile_mode=compile_mode)
+                accum=tokens // micro, kv_heads=kv, count_sort=count_sort, fused_grad=fused_grad, compile_mode=compile_mode,
+                muon_stacked=muon_stacked)
 
 
 def config_tag(c):
@@ -142,6 +144,8 @@ def config_tag(c):
         parts.append("count")
     if c.get("fused_grad"):
         parts.append("fgrad")
+    if c.get("muon_stacked"):
+        parts.append("mstack")
     if c.get("compile_mode", "default") != "default":
         parts.append("cg")
     if c.get("deterministic"):
@@ -839,6 +843,8 @@ def build_training(c):
     optimizer = orig_model.setup_optimizer(unembedding_lr=0.008, embedding_lr=0.3, weight_decay=0.28) # base_train defaults
     if cache != "off" or c["fp8_experts"]:
         weight_cache.refresh_after_each_step(optimizer, orig_model)
+    if c.get("muon_stacked"):
+        optimizer.use_stacked_storage(orig_model)
     loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, device_batch_size, seq, split="train", device=device)
     accum = c.get("accum", ACCUM)
     state = {"batch": next(loader)}
@@ -872,6 +878,9 @@ def build_training(c):
             optimizer.step()
             sync()
         model.zero_grad(set_to_none=True)
+        if c.get("muon_stacked"):
+            optimizer.attach_stacked_grads()
+            assert optimizer.stacked_misses == 0, "muon_stacked: a gradient left its stacked buffer"
         cuda_sync()
         return (time.time() - t0) * 1000, loss_total / accum # .item() later, outside the timed region
 
@@ -1092,6 +1101,41 @@ def run_partb_part(args, sh):
         ident = rep["identical"].get(name, {})
         ident = "" if not ident else ("failed" if failed(ident) else f"{ident['identical']} (loss diff {ident['loss_diff']:.2e})")
         print(f"  {name:<34}{r['ms_per_step']:>9.1f}{r['spread']:>8.1f}{ratio:>11}{(f'{-saving:+.1f}' if vs else ''):>10}  {verdict:<8} {ident}")
+
+
+MSTACK_PAIRS = (("dense", {}), ("port", dict(count_sort=True, fused_grad=True)))
+
+
+def run_mstack_part(args, sh):
+    """Persistent stacked storage for the Muon groups (--muon-stacked, STACK_IDEAS #7), for dense and for the port
+    with count sort and fused grad: timing with and without, and bit-identity of each pair by deterministic training."""
+    d = args.depth
+    cfg = lambda v, kw, **extra: config(v, depth=d, cache="compiled", **kw, **extra)
+    items = [(v, kw) for v, base in MSTACK_PAIRS for kw in (base, dict(base, muon_stacked=True))]
+    path = os.path.join(args.out_dir, f"report_mstack_d{d}.json")
+    rep = {}
+    save = lambda: dump(rep, path)
+    st = time_configs([cfg(v, kw) for v, kw in items], args, save=lambda out: (rep.update(timing=step_summary(out)), save()))
+    det = lambda v, kw: attempt(lambda: run_worker("train_hash", cfg(v, kw, deterministic=True), args.out_dir, steps=3))
+    rep["identical"] = {}
+    for v, base in MSTACK_PAIRS:
+        a, b = det(v, base), det(v, dict(base, muon_stacked=True))
+        rep["identical"][v] = (a if failed(a) else b) if failed(a) or failed(b) else dict(
+            identical=a["hash"] == b["hash"], loss_diff=max(abs(x - y) for x, y in zip(a["losses"], b["losses"])))
+        save()
+    tag = lambda v, kw: config_tag(cfg(v, kw))
+    print(f"\nMuon stacked storage, depth {d}, weight cache (compiled), {args.reps} processes each.")
+    print(f"  {'version':<44}{'ms':>9}{'spread':>8}{'saved':>9}  bit-identical to the version without")
+    for v, base in MSTACK_PAIRS:
+        a, b = st[tag(v, base)], st[tag(v, dict(base, muon_stacked=True))]
+        for kw, r in ((base, a), (dict(base, muon_stacked=True), b)):
+            if failed(r):
+                print(f"  {tag(v, kw):<44}failed: {r['failed']}")
+                continue
+            saved = a["ms_per_step"] - r["ms_per_step"] if r is b and not failed(a) else None
+            ident = rep["identical"][v] if r is b else {}
+            ident = "" if not ident else ("failed" if failed(ident) else f"{ident['identical']} (loss diff {ident['loss_diff']:.2e})")
+            print(f"  {tag(v, kw):<44}{r['ms_per_step']:>9.1f}{r['spread']:>8.1f}{('' if saved is None else f'{saved:+.1f}'):>9}  {ident}")
 
 
 def run_steps_part(args, sh):
@@ -1551,7 +1595,7 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
 def main():
     p = argparse.ArgumentParser(description="Speed checks for the MoE dispatch rewrite and the weight cache")
     p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism", "steps", "fp8-layers", "fp8-experts",
-                                      "stack-steps", "partb"], default="dispatch")
+                                      "stack-steps", "partb", "mstack"], default="dispatch")
     p.add_argument("--device-batch-size", type=int, default=None, help="override the depth's default (e.g. after an out-of-memory error); shows in file names")
     p.add_argument("--tokens-per-step", type=int, default=None, help="tokens per optimizer step (sets the micro-steps); shows in file names")
     p.add_argument("--kv-heads", type=int, default=None, help="GQA: key/value heads (default: one per head, as base_train); shows in file names")
@@ -1601,6 +1645,8 @@ def main():
         return run_stack_steps_part(args, sh)
     if args.part == "partb":
         return run_partb_part(args, sh)
+    if args.part == "mstack":
+        return run_mstack_part(args, sh)
     report = {"verify": verify(sh)}
     if not args.smoke:
         report["verify"].update(verify_training())

@@ -48,6 +48,7 @@ parser.add_argument("--data-seed", type=int, default=-1, help="shuffle the order
 # FP8 training
 parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU and torchao)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
+parser.add_argument("--muon-stacked", action="store_true", help="Muon groups keep their params and grads in one stacked tensor each, so the optimizer step stacks and copies nothing. Bit-identical. See nanochat/optim.py")
 parser.add_argument("--fused-grad", action="store_true", help="with --cache-weights: routed experts' weight gradients go straight into an fp32 buffer (one kernel per micro-step instead of a cast and an add). Bit-identical. See nanochat/weight_cache.py")
 parser.add_argument("--compile-mode", type=str, default="default", choices=["default", "reduce-overhead"], help="torch.compile mode for the model; reduce-overhead uses CUDA graphs")
 parser.add_argument("--cache-weights", type=str, default="off", choices=["off", "eager", "compiled"], help="convert weights (bf16 casts, FP8 quantization) once per optimizer step instead of every micro-step. Bit-identical when the refresh is compiled like the model; eager refresh is BF16-only. See nanochat/weight_cache.py")
@@ -401,6 +402,8 @@ if resuming:
     del optimizer_data
 if args.cache_weights != "off":
     weight_cache.refresh_after_each_step(optimizer, orig_model)
+if args.muon_stacked: # after the weight cache (it re-homes fused_grad buffers) and before the first forward
+    optimizer.use_stacked_storage(orig_model)
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
@@ -648,6 +651,9 @@ while True:
     if moe_diag is not None:
         moe_diag.after_step()
     model.zero_grad(set_to_none=True)
+    if args.muon_stacked:
+        optimizer.attach_stacked_grads()
+        assert optimizer.stacked_misses == 0, "--muon-stacked: a gradient left its stacked buffer" # bit-identical anyway; a lost speedup
     train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
     if moe_diag is not None:
         moe_diag.on_train_loss(train_loss_f)

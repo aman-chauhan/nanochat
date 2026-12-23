@@ -29,6 +29,11 @@ STARVED_SHARE = 0.001    # an expert with under 0.1% of the tokens is starved
 SIMILARITY_TOKENS = 256
 
 
+
+def _grad(p):
+    # fused_grad (weight_cache): routed-expert gradients sit in a main-grad buffer until the optimizer step
+    return p.grad if p.grad is not None else getattr(p, "_main_grad", None)
+
 class MoEDiag:
     def __init__(self, model, optimizer, probe_idx, path, grad_every=100):
         self.model, self.optimizer, self.path, self.grad_every = model, optimizer, path, grad_every
@@ -147,7 +152,7 @@ class MoEDiag:
             self.snapshot = None
             return
         self.snapshot = (step, {role: [p.detach().clone() for p in ps] for role, ps in self._roles().items()},
-                         {role: math.sqrt(sum(p.grad.float().pow(2).sum().item() for p in ps if p.grad is not None))
+                         {role: math.sqrt(sum(g.float().pow(2).sum().item() for g in map(_grad, ps) if g is not None))
                           for role, ps in self._roles().items()})
 
     @torch.no_grad()

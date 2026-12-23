@@ -62,13 +62,15 @@ class CachedCastAccum(torch.autograd.Function):
     (attach_main_grads). Opt-in, routed experts only: enable(model, fused_grad=True)."""
     @staticmethod
     def forward(ctx, weight, cached, main_grad):
-        ctx.save_for_backward(main_grad)
+        # A plain attribute, not save_for_backward: the buffer is where the gradient goes, not an input to it, and
+        # with --muon-stacked the buffers are views of one tensor, whose shared version counter would make every
+        # other layer's add look like a forbidden in-place change of this saved tensor.
+        ctx.main_grad = main_grad
         return cached
 
     @staticmethod
     def backward(ctx, grad):
-        main_grad, = ctx.saved_tensors
-        main_grad.add_(grad)
+        ctx.main_grad.add_(grad)
         return None, None, None
 
 
@@ -142,7 +144,9 @@ def enable(model, compile_refresh=False, fused_grad=False):
             lists["cast_src"].append(weight); lists["cast_dst"].append(buf)
             if fused_grad and getattr(module, "CAST_TO_BF16_ON_CUDA", False): # the routed experts
                 module.register_buffer(name + MAIN_GRAD, torch.full_like(weight, -0.0), persistent=False)
-                model._main_grads = getattr(model, "_main_grads", []) + [(weight, getattr(module, name + MAIN_GRAD))]
+                weight._main_grad = getattr(module, name + MAIN_GRAD) # for readers of the gradient before the step (moe_diag)
+                # (weight, module, buffer name): the buffer is looked up each time, as --muon-stacked re-homes it
+                model._main_grads = getattr(model, "_main_grads", []) + [(weight, module, name + MAIN_GRAD)]
             nbytes += buf.numel() * buf.element_size()
         elif kind == "rows":
             e, n, k = weight.shape
@@ -188,15 +192,15 @@ def refresh_after_each_step(optimizer, model):
 
 
 def attach_main_grads(model):
-    for weight, main_grad in model._main_grads:
+    for weight, module, name in model._main_grads:
         assert weight.grad is None, "fused_grad: autograd also produced a gradient for a fused weight"
-        weight.grad = main_grad
+        weight.grad = getattr(module, name)
 
 
 @torch.no_grad()
 def reset_main_grads(model):
-    for weight, main_grad in model._main_grads:
-        main_grad.fill_(-0.0)
+    for weight, module, name in model._main_grads:
+        getattr(module, name).fill_(-0.0)
         weight.grad = None # zero_grad(set_to_none=True) would too; the buffer itself is kept
 
 
