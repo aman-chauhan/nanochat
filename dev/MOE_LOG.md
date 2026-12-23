@@ -8,10 +8,10 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
-| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`); stop $250 in `3796182` (tag `step4a-2c-base4`; the agent moves to it after Stage 1 and the reruns) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
-| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 8.50 ($37.33; session C 1.66, $7.29; GQA probe 0.32, $1.41; session D 2.99, $13.13). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: paused 03:05 after 3 of 12 reruns, runner's spend $89.73 after 52 trials; second pause for tests on CPU and GPU and Muon stacked storage (user); stop $250 |
+| Current step | **Step 4a (MoE tuning) paused since 03:05, 2026-12-23** (second pause: tests, Muon stacked storage; 9 reruns, then Stage 2, follow), Stage 1 since 06:38 in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
+| Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`); stop $250 in `3796182` (tag `step4a-2c-base4`); tests pass with or without a GPU in BASE5 (tag `step4a-2c-base5`; the agent moves to it after the reruns) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
+| Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). Speed session E (Muon stacked storage, during Step 4a pause 2, 2026-12-23), about $4.50 (done, $4.03). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 9.42 ($41.36; session C 1.66, $7.29; GQA probe 0.32, $1.41; session D 2.99, $13.13; session E 0.92, $4.03). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: paused 03:05 after 3 of 12 reruns, runner's spend $89.73 after 52 trials; second pause for tests on CPU and GPU and Muon stacked storage (user); stop $250 |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -1206,9 +1206,45 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - Bench part `mstack`.
 - **Tuning base:** gets the `test_every_parameter_trains` fix and the golden-run dynamo reset. That will need a base5 tag, if the tests pass.
 
+### 2026-12-23 07:55: Pause 2 done: every test passes, Muon stacked storage measured (speed session E)
+
+- **Tests:** they now pass both on CPU and with the GPU visible. That is the same behaviour as before; only the test setup changed.
+
+  | Branch | CPU | GPU visible |
+  |---|---|---|
+  | `step4-partb` `cae9d67` | 138 passed, 12 skipped | 126 passed, 24 skipped |
+  | Tuning base5 `bd73e92` | 68 passed, 10 skipped | 74 passed, 4 skipped |
+
+  - Skips: GPU-only tests on CPU; CPU-compile tests where setuptools is absent, as in the training environment; and the gloo case, which lacks an op `DistMuonAdamW` uses. Every other test runs in at least one of the two.
+  - Fixes, all in tests (a new `tests/conftest.py`):
+    - CPU models use SDPA: FA3 loads when a GPU is visible but has no CPU kernel.
+    - Subprocesses get no GPU, so the bench's depth-2 workers run on CPU.
+    - These are restored after each test: the MoE forward methods (the bench reassigns them), the compiler settings, deterministic mode, and the fp32 matmul precision. On torch 2.9, setting the precision, even to its current value, rewrites the CPU matmul setting from `none` to `ieee`, which rounds differently. That made the golden runs fail depending on test order.
+    - Eager weight-cache workers run without the compiler.
+    - The nccl test compiles in-process.
+- **One real bug, in the new code:** with `--muon-stacked`, `--fused-grad` and count sort together, backward failed. The main-grad buffers became views of one tensor, and their shared version counter tripped `save_for_backward`'s check. `CachedCastAccum` now keeps its buffer as a plain attribute.
+- **Item 2, `--muon-stacked`** (`5d0a620`): each Muon group's parameters are views of one stacked tensor, and the grads accumulate into one buffer, so the step no longer stacks or copies.
+  - Eager exactness on CPU: bit-identical, alone and with count sort plus fused grad, for MoE and dense. So is `DistMuonAdamW` with nccl.
+  - Speed session E, 05:47-06:42, 0.92 GPU-h, $4.03. Compiled weight cache, ms per step:
+
+    | Depth | Version | Without | With | Saved | Bit-identical |
+    |---|---|---|---|---|---|
+    | 16 | Dense | 1780.1 | 1780.5 | -0.5 | no, loss diff 9.5e-07 |
+    | 16 | Port + count + fgrad | 1979.7 | 1977.7 | +2.1 | no, loss diff 0 |
+    | 24, 524,288 tokens | Dense | 5130.6 | 5119.3 | +11.3 (0.2%) | yes |
+    | 24, 524,288 tokens | Port + count + fgrad | 5840.7 | 5832.3 | +8.4 (0.1%) | yes |
+
+  - Below the 1% bar at both depths. Bit-identity flips by depth, as with the other options. **Not recommended for the Step 4 pin**; it stays on `step4-partb` behind its flag.
+  - The diagnostics fix in the same commit (routed grad norms read 0 under `--fused-grad`) is needed whenever `--fused-grad` is adopted.
+- **Tuning base5:** `bd73e92`, tag `step4a-2c-base5`, which descends from `50815e2`.
+  - It changes the tests, `CODE_BASE_TAG`, and the check trial's name (`s0_moe_half_base5`).
+  - Model code and protected blocks are as at base4.
+- **Pause cost:** 03:05-07:55, about 4.8 pod-hours (about $21). That includes session E's $4.03; the GPU was otherwise idle while the CPU tests ran.
+- **Next:** the agent gets the go. It runs the 9 reruns, resets to `step4a-2c-base5`, runs the base check, then Stage 2.
+
 ## Speed study
 
-Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.51 h, $24.20.
+Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 9.42 h, $41.36.
 
 **Rule.** Reject any change that alters model outputs beyond normal rounding (Section 9). Bit-identity is sufficient but not required. Any change to code that dense also runs applies to dense too, and needs a new pin before Step 3.
 
