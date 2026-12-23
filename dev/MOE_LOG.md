@@ -1362,6 +1362,13 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - A full GPU run waits for a free GPU (at the pin build).
 - **Caveat:** if a 4c run reads every training shard (a second epoch), no shard is held out, and the script stops. To check when 4c is priced.
 
+### 2026-12-23 17:05: Micro-batch 16 for MoE at depth 24 added to the Step 4 pin work (user)
+
+- **The issue:** at depth 24 (the 4c size), dense fits micro-batch 16 but MoE only 8, about 196 MiB short. Each expert then sees about 2K tokens per matmul instead of about 8K at depth 16, and every per-micro-step overhead is paid twice as often.
+- **Estimate** (STACK_IDEAS #1): about 8% faster MoE steps at depth 24, and the MoE / dense gap about 4.6% smaller. The GQA probe showed the same direction (MoE -8.0%, dense -3.4%).
+- **The total batch (524,288) stays fixed:** it is a learning setting.
+- **Decided:** free the memory as part of the pin build, after 4a. Then check speed and exactness on the GPU. Any candidate that changes `gpt.py` (dense) goes to the user first.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 9.42 h, $41.36.
