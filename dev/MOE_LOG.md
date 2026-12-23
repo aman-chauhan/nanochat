@@ -11,7 +11,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 | Current step | **Step 4a (MoE tuning) running, Stage 1 since 06:38** in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`); stop $250 in `3796182` (tag `step4a-2c-base4`; the agent moves to it after Stage 1 and the reruns) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
-| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 8.50 ($37.33; session C 1.66, $7.29; GQA probe 0.32, $1.41; session D 2.99, $13.13). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: running again since 01:58, the 12 Stage 1 reruns (until about 06:40), then base4 and Stage 2; runner's spend $84.83 after 49 trials at the pause; stop $250 |
+| GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 8.50 ($37.33; session C 1.66, $7.29; GQA probe 0.32, $1.41; session D 2.99, $13.13). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: paused 03:05 after 3 of 12 reruns, runner's spend $89.73 after 52 trials; second pause for tests on CPU and GPU and Muon stacked storage (user); stop $250 |
 
 GPU-hours count run time only, not idle pod time, at $4.39 per hour. Steps 0-2 are made up of:
 
@@ -1179,6 +1179,32 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Progress:** the first rerun, `s1_router_score_softmax_rerun`, is running (started 01:58). No new STAGE file. PAUSED.md is still there, with a RESUMED line.
 - **Disk and watcher:** disk is at 34%; the watcher is running.
 - **Branch not pushed:** `moe-tune` was not pushed, because HEAD is the transient trial commit `790f95e`.
+
+### 2026-12-23 03:10: Step 4a paused again: tests on CPU and GPU, Muon stacked storage
+
+- **The user decided (02:00):**
+  - pause after the trial then running;
+  - make every test pass on CPU and on GPU;
+  - write STACK_IDEAS #7 (persistent stacked storage for the Muon groups) and check it on CPU and GPU while no trial runs;
+  - clean up the old PAUSED.md, which the supervisor deleted at 02:03;
+  - push `moe-tune` properly.
+- **Agent:** it finished the rerun it had started at 02:42 rather than kill it, which would have left a crash record under the tag. It paused at 03:05.
+- **First 3 reruns** (original raw delta in brackets): all three originals are now `discard`.
+
+  | Rerun | Delta | Step | Guardrails |
+  |---|---|---|---|
+  | `router_score_softmax` | +0.002776 (+0.002902) | 1154.6 ms | FAIL, its own |
+  | `router_logit_scale` 0.5 | -0.000495 (-0.000504) | 1152.0 ms | PASS |
+  | `expert_init_scale` 0.8 | -0.001814 | 1141.3 ms (originally 1157.3) | PASS |
+
+- **Why `moe-tune` was not pushed:** in Stage 1 its head is a temporary trial commit that the runner resets after each trial. Pushing one would leave the remote ahead of the branch, and the next push would then need a force. The branch itself does not change.
+- **New push rule:** push the last kept commit, that is, HEAD, or HEAD~1 when HEAD is a `trial ...` commit. Kept commits form one line, so every push is a fast-forward. `origin/moe-tune` stays at `50815e2` until the agent moves to the next base. That base descends from `50815e2` (checked), so the push will be a fast-forward. No pin moves.
+- **Item 2 code** on `step4-partb`, uncommitted until tested: `--muon-stacked` makes each Muon group's parameters views of one stacked tensor, and its gradients accumulate into one buffer that starts each step at -0.0. The step therefore stacks and copies nothing.
+  - `DistMuonAdamW`: the reduce_scatter reads that buffer, and the all_gather writes in place into the parameters.
+  - fused_grad buffers are moved into the group's buffer.
+  - moe_diag now reads fused_grad buffers: before this, the routed experts' gradient norm read 0 under `--fused-grad`, a Part B diagnostics bug.
+  - Bench part `mstack`.
+- **Tuning base:** gets the `test_every_parameter_trains` fix and the golden-run dynamo reset. That will need a base5 tag, if the tests pass.
 
 ## Speed study
 
