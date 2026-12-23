@@ -8,7 +8,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | **Step 4a (MoE tuning) running, Stage 2 from 10:59, 2026-12-23** on base5 (`bd73e92`); the check trial `s0_moe_half_base5` first; paper reading ended. Stage 1 since 06:38 in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
+| Current step | **Step 4a (MoE tuning) running, Stage 2 from 10:59, 2026-12-23** on base5 (`bd73e92`; check trial passed). Greedy step: current best `expert_init_scale` 1.0; paper reading ended. Stage 1 since 06:38 in `/workspace/nanochat-tune` (`moe-tune`), driven by a second Claude Code session (tmux `tune`), started 03:12 UTC, 2026-12-22. This session supervises and runs nothing on the GPU until it ends. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`); stop $250 in `3796182` (tag `step4a-2c-base4`); tests pass with or without a GPU in BASE5 (tag `step4a-2c-base5`; the agent moves to it after the reruns) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). Speed session E (Muon stacked storage, during Step 4a pause 2, 2026-12-23), about $4.50 (done, $4.03). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
 | GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 9.42 ($41.36; session C 1.66, $7.29; GQA probe 0.32, $1.41; session D 2.99, $13.13; session E 0.92, $4.03). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: paused 03:05 after 3 of 12 reruns, runner's spend $89.73 after 52 trials; second pause for tests on CPU and GPU and Muon stacked storage (user); stop $250 |
@@ -1286,6 +1286,25 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - Raised with the user.
 - **Paper reading ended:** the tracked `dev/autoresearch/claude_settings.json` (base5) was copied into the agent's `.claude/settings.local.json`. It denies `curl` and the arxiv skill. The old file is kept in `run_records/tune_settings_stage1.json`.
 - **Pushes:** `moe-tune` pushed to `bd73e92`, fast-forward from `50815e2`. The watcher was re-armed.
+
+### 2026-12-23 12:37: Step 4a check, Stage 2 greedy
+
+- **Progress:** $110.70 spent, 65 trials. No new STAGE file; no STOPPED.md or FINAL.md.
+- **Base5 check `s0_moe_half_base5`:** 0.900019 (delta -0.000018) at 1142.8 ms, which is 0.4% faster than 1,147.66, within the 0.5% limit. PASS.
+- **Greedy so far:**
+
+  | Trial | Adds | Delta | Eq-time delta | Step | Status |
+  |---|---|---|---|---|---|
+  | `s2_g1` | `expert_init_scale` 1.0 | -0.001881 | -0.002128 | 1143.5 ms | keep |
+  | `s2_g2` | `router_init_scale` 0.5 | -0.001922 | -0.002399 | 1139.7 ms | discard |
+  | `s2_g3` | `expert_lr_mult` 1.5 | -0.000955 | -0.001492 | 1138.7 ms | discard |
+
+  - `g2` gains only 0.00027 over the best, below the 0.0005 threshold. At equal steps it is the same (-0.001922 vs -0.001881).
+  - `g3` is worse than the best alone, as STAGE_1.md expected from the overlap.
+  - `g4` (`moe_routed_scale` 4.0) is running.
+- **Pod time:** 33.41 h, about $146.65. Spend is $127.86: the runner's $110.70 plus sessions D and E. The gap is about $18.8, steady.
+- **Disk:** 34% used. The watcher is running.
+- **Pushes:** `moe-tune` pushed to `73ba560` (`s2_g1`, kept), fast-forward from `bd73e92`.
 
 ## Speed study
 
