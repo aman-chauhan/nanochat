@@ -1318,6 +1318,16 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - The rest: `g4` (`moe_routed_scale` 4.0, +0.001792); `g5` (`shared_init_scale` 0.8, +0.000267); `r1` (`expert_init_scale` 1.25, -0.000352); `r2` (0.7, -0.001414); `g3` (`expert_lr_mult` 1.5, -0.000955).
 - **The agent was told:** decide `s2_j2` under the new rule, reset to base6 (re-committing knobs only if `j2` is kept), re-read the rules, and carry on. It acknowledged at 14:38 and is updating its decision script.
 
+### 2026-12-23 14:55: Step 4 pin contents decided (user)
+
+- **The Step 4 speed code:** the port in its exact form (`--moe-fast --moe-no-router-shared`), plus count sort (`--moe-count-sort`) and the fused gradient (`--fused-grad` with `--cache-weights`), with the diagnostics fix.
+- **Left out:**
+  - router_shared: it saves under 1% (13-41 ms) and is the one part of the port that changes routing numerics.
+  - CUDA graphs: the worker crashes.
+  - Muon stacked storage: saves 0.2% or less.
+- **To do before Step 4b:** merge this into the Step 4 pin after 4a, and time count sort and the fused gradient on top of port-exact; they were timed on the regular port (about 30 min of GPU).
+- **The user is arranging 8 H100s for 4b and 4c** (set on 2026-12-21). Not yet priced.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 9.42 h, $41.36.
