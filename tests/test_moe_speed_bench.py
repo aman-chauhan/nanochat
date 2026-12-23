@@ -280,6 +280,7 @@ def test_stack_steps_part_end_to_end(tmp_path):
     assert all("peak_allocated_gib" in v for v in r.values())
 
 
+@pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
 def test_a_failed_worker_is_recorded_and_the_part_goes_on(tmp_path, monkeypatch):
     # Session B attempt 1 lost five finished results when one candidate crashed. Now: the failure is recorded with
     # its last error line, its log is kept, the other items still run, and the report is written.
@@ -297,6 +298,7 @@ def test_a_failed_worker_is_recorded_and_the_part_goes_on(tmp_path, monkeypatch)
     assert len(logs) == 1 and "Traceback" in logs[0].read_text()
 
 
+@pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
 def test_time_configs_records_a_failure_and_saves_after_each_config(tmp_path, monkeypatch):
     import scripts.moe_speed_bench as b
     bad, good = b.config("top1max", depth=2), b.config("reference", depth=2)

@@ -25,6 +25,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def worker(*args):
     env = dict(os.environ, NANOCHAT_DTYPE="bfloat16")
+    if "--compiled" not in args: # eager checks: the optimizer's compiled step runs eagerly too (same math), as on
+        env["TORCHDYNAMO_DISABLE"] = "1" # CPU it would need setuptools, which the training environment lacks
     r = subprocess.run([sys.executable, "-m", "tests.test_weight_cache", *args], cwd=ROOT, env=env,
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-3000:]
