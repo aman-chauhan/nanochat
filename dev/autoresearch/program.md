@@ -76,7 +76,7 @@ reason that isn't `knobs.json`, stop and write `run_records/tune/STOPPED.md`.
 - **Threshold:** for each depth and length, `baselines.json` holds the Stage 0 mean and a threshold,
   max(0.0005, 2 x the spread of the repeated baseline runs).
 - **Equal-time delta** (from Stage 2 on; user, 2026-12-22). Step 4 compares models at equal training time, so a
-  faster step is worth more steps. Every decision uses `delta_equal_time` = delta + k x ln(step_ms / baseline
+  faster step is worth more steps. Every decision uses `delta_equal_time` (except Stage 2's keep decisions, below) = delta + k x ln(step_ms / baseline
   step_ms), which the runner prints after each trial and `--report` lists (`eq-time`). At depth 12, k is from Stage
   0's half vs full baselines (about 0.068: 1% faster is worth about -0.0007); at depth 16 it is from the study's M1
   vs M4b (about 0.036). A change *helps* if its equal-time delta is at least the threshold below the comparison
@@ -135,12 +135,19 @@ proper, on the sensitive settings only. Changed on 2026-12-22 by the user from a
    `s0_moe_half_base5`, `--stage 0`, status `reference`. It must land within the threshold of the half-length
    baseline's val_bpb and within 0.5% of its step time (1,148 ms). If not, stop and write `STOPPED.md`.
 1. Greedy: take each sensitive setting's best helping value from Stage 1, best first. Add one at a time to the current
-   best configuration; *keep* (status `keep`, the commit stays) if its equal-time delta is at least the threshold
-   below the current best's and guardrails pass; otherwise *discard* (status `discard`, `git reset --hard` to the current best).
+   best configuration; *keep* (status `keep`, the commit stays) if its equal-step delta (`delta`) is at least the
+   threshold below the current best's and guardrails pass; otherwise *discard* (status `discard`, `git reset --hard` to the current best).
 2. Refine: for each setting in the current best, try one step further in its helping direction and the midpoint
    between the pin and its value, within the ranges. Same keep rule.
 3. With trials left, use your judgment, guided by the diagnostics: settings that were neutral alone, pairs that may
    interact, values between the Stage 1 grid points. Same keep rule. Prefer fewer changed settings when results tie.
+
+**Stage 2 keep rule: equal steps** (user, 2026-12-23; tag `step4a-2c-base6`). Stage 2's settings don't change the
+compute per step, yet trials with the same compute ran between 1,127 and 1,158 ms, and 1% of step time is worth about
+0.0007 of equal-time delta, more than the threshold. So Stage 2 keeps on the equal-step delta. Step time is a
+guardrail only (the 10% cap). Report both deltas for every decision. Stage 2c, Stage 3 and the winner still use the
+equal-time delta. The Stage 2 trials decided before base6 were checked under this rule; none changes. base6 changes
+only this file and the tag, so it needs no new check trial.
 
 **Stage 2c: code changes to the MoE layer, half length (at most 40 trials, about $65; the runner enforces the cap).**
 Added on 2026-12-22 with the user's approval, widened and raised from 12 trials the same day. Some problems are out of
@@ -186,7 +193,8 @@ itself ended with Stage 1.
    CPU smoke trial with your knobs must run. If it fails, the trial doesn't start: fix the code and try again (gate
    failures don't count as trials). It takes about 5 minutes when `moe.py` has changed. The gate also refuses any
    change inside a protected block.
-5. **Keep rule:** as in Stage 2 (equal-time delta at least the threshold below the current best's, guardrails pass,
+5. **Keep rule:** equal-time delta at least the threshold below the current best's (not Stage 2's equal-step rule:
+   code changes can change the step time), guardrails pass,
    including the 10% step-time cap, the 1% size limit and no more dead or starved experts). Discard: `git reset --hard` to
    the current best, which also restores `moe.py`.
 6. **Crashes:** a crash caused by your variant may be fixed and rerun under a new tag. It doesn't count toward the

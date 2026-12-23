@@ -66,7 +66,7 @@ STAGE_2_MAX_TRIALS = 20
 STAGE_2C_MAX_TRIALS = 40
 SIZE_LIMIT = 0.01          # total and active parameters and FLOPs per token within 1% of the baseline
 STAGE_3_MAX_VARIANTS = 2
-CODE_BASE_TAG = os.environ.get("MOE_TRIAL_CODE_BASE", "step4a-2c-base5")   # git tag on the scaffold commit; diffs and moe.py changes are measured from it
+CODE_BASE_TAG = os.environ.get("MOE_TRIAL_CODE_BASE", "step4a-2c-base6")   # git tag on the scaffold commit; diffs and moe.py changes are measured from it
 CODE_FILES_ALLOWED = {"nanochat/moe.py", KNOBS}
 # Approval of a kept variant's moe.py (sha256), written by the supervising session after the user's review; outside the worktree
 COLUMNS = ["tag", "stage", "depth", "length", "model", "val_bpb", "delta", "margin_vs_dense", "step_ms", "peak_gb",
