@@ -189,7 +189,7 @@ itself ended with Stage 1.
    `knobs.json` together (`git add nanochat/moe.py dev/autoresearch/knobs.json`), with the idea, the diagnostic that
    motivated it and the paper it came from, if any, in the message. Run with `--stage 2c`, tags `s2c_<name>`.
 4. **The runner's code gate** runs first, on CPU, uncharged: only `nanochat/moe.py` and `knobs.json` may differ from
-   the git tag `step4a-2c-base2`; everything must be committed; the dense and default-MoE golden tests must pass; a
+   the git tag `step4a-2c-base7`; everything must be committed; the dense and default-MoE golden tests must pass; a
    CPU smoke trial with your knobs must run. If it fails, the trial doesn't start: fix the code and try again (gate
    failures don't count as trials). It takes about 5 minutes when `moe.py` has changed. The gate also refuses any
    change inside a protected block.
@@ -199,7 +199,9 @@ itself ended with Stage 1.
    the current best, which also restores `moe.py`.
 6. **Crashes:** a crash caused by your variant may be fixed and rerun under a new tag. It doesn't count toward the
    two-crash stop, but every GPU trial counts toward the 40.
-7. Write `STAGE_2c.md`: every variant tried, the diff of each kept variant, the diagnostics before and after, and the
+7. **When to end** (user, 2026-12-23): work through the untried ideas (your ranking in `papers/INDEX.md` and the examples
+   above) and tune or combine near-misses; end Stage 2c when the ideas run out, at 40 trials or at $230 spent.
+8. Write `STAGE_2c.md`: every variant tried, the diff of each kept variant, the diagnostics before and after, and the
    results table. Then go straight on to Stage 3: no review step, nobody's go-ahead is needed. The supervising
    session reviews kept variants while you work and reports them to the user; the user decides on adoption after
    `FINAL.md`.
@@ -227,6 +229,6 @@ otherwise the pin). Then stop.
 ## Stop conditions
 
 Stop (write `run_records/tune/STOPPED.md` with the reason and the state) only when: the runner reports the budget is
-reached ($250, about 57 GPU-hours, enforced by the runner; raised from $170 by the user on 2026-12-22, to $210 because trials take about 23 minutes, not 17, then to $230 for Stage 2c, then to $250 for the 12 Stage 1 reruns after the supervisor's CPU tests slowed them); Stage 0's first trial took over 25 minutes; two crashes
+reached ($265, about 60 GPU-hours, enforced by the runner; raised from $170 by the user on 2026-12-22, to $210 because trials take about 23 minutes, not 17, then to $230 for Stage 2c, then to $250 for the 12 Stage 1 reruns after the supervisor's CPU tests slowed them, then to $265 so Stage 2c can run to $230, tag `step4a-2c-base7`); Stage 0's first trial took over 25 minutes; two crashes
 in a row not caused by `knobs.json` (or, in Stage 2c, by your variant); the GPU is busy with something else; or Stage 4 is done. Otherwise keep going,
 stage after stage, without asking or waiting for anyone's go-ahead. If your session restarts, follow Setup step 5.
