@@ -39,10 +39,12 @@ def run(m, steps=1):
 
 def test_port_equals_the_bench_stack(monkeypatch):
     import scripts.moe_speed_bench as bench
+    forwards = MoE.forward, TopKRouter.forward
     monkeypatch.setattr(MoE, "forward", bench.stack_forward)
     monkeypatch.setattr(TopKRouter, "forward", bench.router_top1max)
     want = run(tiny())
-    monkeypatch.undo()
+    monkeypatch.setattr(MoE, "forward", forwards[0]) # not undo(): that would also undo the sdpa fixture
+    monkeypatch.setattr(TopKRouter, "forward", forwards[1])
     got = run(tiny(moe_fast=True))
     assert torch.equal(got[0], want[0])
     assert got[1].keys() == want[1].keys() and all(torch.equal(got[1][k], want[1][k]) for k in want[1]), \
