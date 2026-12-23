@@ -37,6 +37,7 @@ def tiny(moe=True, **extra):
 
 
 def golden_run(moe, diag_path=None, **opt):
+    torch._dynamo.reset() # earlier tests in the same process can exhaust the recompile limit, and eager rounds differently
     m = tiny(moe)
     optimizer = m.setup_optimizer(**opt)
     diag = None

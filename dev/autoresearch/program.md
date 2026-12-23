@@ -131,8 +131,8 @@ setting per trial, status `screen`, and reset `knobs.json` to `{}` after each:
 
 **Stage 2: combine and refine, half length (at most 20 trials, about $32; the runner enforces the cap).** Autoresearch
 proper, on the sensitive settings only. Changed on 2026-12-22 by the user from at most 35, to give Stage 2c more trials.
-0. First, one check of the new code base (`step4a-2c-base4`), not counted in the 20: `knobs.json` = `{}`, tag
-   `s0_moe_half_base4`, `--stage 0`, status `reference`. It must land within the threshold of the half-length
+0. First, one check of the new code base (`step4a-2c-base5`), not counted in the 20: `knobs.json` = `{}`, tag
+   `s0_moe_half_base5`, `--stage 0`, status `reference`. It must land within the threshold of the half-length
    baseline's val_bpb and within 0.5% of its step time (1,148 ms). If not, stop and write `STOPPED.md`.
 1. Greedy: take each sensitive setting's best helping value from Stage 1, best first. Add one at a time to the current
    best configuration; *keep* (status `keep`, the commit stays) if its equal-time delta is at least the threshold

@@ -73,8 +73,12 @@ def test_full_size_partial_models_keep_compute_matched():
         assert partial.num_scaling_params()["total"] - dense.num_scaling_params()["total"] == extra_full * n // 16
 
 @pytest.mark.parametrize("layers", [dict(moe_last_n=1), dict(moe_last_n=2), dict(moe_last_n=-1), dict(moe_layers="1:3")])
-def test_every_parameter_trains(layers):
-    torch._dynamo.reset() # the compile limit is per process, a real run trains one model per process
+def test_every_parameter_trains(layers, monkeypatch):
+    # A CPU test: use SDPA even when a GPU is visible (FA3 has no CPU kernel), and run the optimizer's compiled
+    # steps eagerly (CPU compilation needs setuptools). Same math, so the test still checks what it did.
+    import nanochat.flash_attention as fa
+    monkeypatch.setattr(fa, "USE_FA3", False)
+    monkeypatch.setattr(torch._dynamo.config, "disable", True)
     model = build(**layers, **MOE)
     optimizer = model.setup_optimizer()
     for group in optimizer.param_groups:
