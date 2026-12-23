@@ -1173,6 +1173,13 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - Deleting files is blocked for the agent, so it added a RESUMED line to PAUSED.md instead.
   - After the reruns: base4, STAGE_1.md, `s0_moe_half_base4`, then Stage 2.
 
+### 2026-12-23 02:01: Step 4a check 8, reruns started
+
+- **Spend and pod time:** the runner's spend is $84.83 of $250 after 49 trials. The runner still prints $230: the Stage 1 code predates base4. Pod time is 22.80 h ($100.10), 2.2% ahead of the runner's spend plus speed session D's $13.13.
+- **Progress:** the first rerun, `s1_router_score_softmax_rerun`, is running (started 01:58). No new STAGE file. PAUSED.md is still there, with a RESUMED line.
+- **Disk and watcher:** disk is at 34%; the watcher is running.
+- **Branch not pushed:** `moe-tune` was not pushed, because HEAD is the transient trial commit `790f95e`.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.51 h, $24.20.
