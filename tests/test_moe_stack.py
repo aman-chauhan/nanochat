@@ -12,6 +12,13 @@ from nanochat.gpt import GPT, GPTConfig
 from nanochat.moe import MoE, TopKRouter
 
 
+@pytest.fixture(autouse=True)
+def sdpa(monkeypatch):
+    # CPU models: with a GPU visible, Flash Attention 3 loads and would be called on CPU tensors (as in test_step0)
+    import nanochat.flash_attention as fa
+    monkeypatch.setattr(fa, "USE_FA3", False)
+
+
 def tiny(**extra):
     torch.manual_seed(0)
     cfg = GPTConfig(sequence_len=32, vocab_size=256, n_layer=2, n_head=2, n_kv_head=2, n_embd=128, num_experts=4, top_k=1, **extra)
@@ -92,6 +99,8 @@ def test_part_b_ideas_are_bit_identical(mode):
     if mode == "compiled" and importlib.util.find_spec("setuptools") is None:
         pytest.skip("CPU torch.compile needs setuptools")
     env = dict(os.environ, NANOCHAT_DTYPE="bfloat16", CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.getcwd())
+    if mode == "eager":
+        env["TORCHDYNAMO_DISABLE"] = "1" # the optimizer's step is compiled too, which on CPU needs setuptools
     r = subprocess.run([sys.executable, "tests/partb_exactness.py", mode], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr[-2000:]
     line = [l for l in r.stdout.splitlines() if l.startswith("compiled=")][0]
