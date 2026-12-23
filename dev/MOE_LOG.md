@@ -1332,6 +1332,23 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 
 - At the user's request, M4b's step-4,000 and step-6,000 checkpoints (model, optimizer and meta files) were deleted. That freed 14.6 GB: `/workspace` went from 127 to 120 GB used. Every run now keeps only its final checkpoint.
 
+### 2026-12-23 15:37: Step 4a check
+
+- **Progress:** $123.59 spent, 73 trials. Stage 2: 11 decided and `s2_j5` running (`expert_lr_mult` 1.25), so 12 of 20 used. No new STAGE file; no STOPPED.md or FINAL.md.
+- **Since 14:36** (equal-step delta; the gain over the best, `s2_g1` at -0.001881, is in brackets): all three discarded.
+
+  | Trial | Adds | Delta |
+  |---|---|---|
+  | `j2` | `router_logit_scale` 0.5 | -0.002129 (0.00025) |
+  | `j3` | `expert_wd_mult` 2.0 | -0.002175 (0.00029) |
+  | `j4` | `router_init_scale` 0.5 and `router_logit_scale` 0.5 | -0.002067 (0.00019) |
+
+  - The old equal-time rule would also have discarded them. `j3` came closest: 0.00049 against 0.0005.
+  - Pattern: several additions each gain 0.0002-0.0003, all below the threshold.
+- **Pod time:** 36.41 h, about $159.85. Spend is $140.75 (runner plus sessions D and E). The gap is about $19.1, steady.
+- **Disk:** 113 GB used (31%). The watcher is running.
+- **Pushes:** `moe-tune` stays at `8866616` (base6, the current best's commit). Already up to date.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 9.42 h, $41.36.
