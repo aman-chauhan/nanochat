@@ -1094,6 +1094,27 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
   - base4's `test_moe_tune.py`: 22 pass.
 - **Timing:** the Part B timing parts started at 23:33 with the machine otherwise quiet.
 
+### 2026-12-23 00:20: Speed session D, Part B at depth 16
+
+`partb` part, depth 16, 524,288 tokens per step, weight cache (compiled) everywhere, 2 processes each (23:33-00:18, about $3.30, no CPU load):
+
+| Version | ms | Spread | MoE/dense | vs port | Bar (1%) | Bit-identical to port (deterministic) |
+|---|---|---|---|---|---|---|
+| dense | 1784.7 | 3.5 | | | | |
+| bench stack | 1984.4 | 1.3 | 1.1119x | | | True |
+| port | 1986.5 | 1.0 | 1.1131x | | | |
+| port-exact (no merged router matmul) | 1999.9 | 0.4 | 1.1206x | +13.4 | | False |
+| port + count sort | 1988.2 | 3.5 | 1.1141x | +1.7 | not met | False |
+| port + fused grad | 1981.0 | 0.4 | 1.1100x | -5.5 | not met | True |
+| port + CUDA graphs | failed: worker segfault (exit -11) after 59 s, before step 1 | | | | | |
+| port + count sort + fused grad | 1983.4 | 5.5 | 1.1114x | -3.1 | not met | True |
+
+- **The port reproduces session C:** it is bit-identical to the bench stack, and dense and the stack match session C to 0.1-0.3%.
+- **The merged router matmul is worth 13.4 ms (0.7%)** at depth 16.
+- **Count sort is not bit-identical on the GPU**, even though it was on CPU (eager and compiled); count sort with fused grad is. The cause is not known, perhaps the compiler's fusion. It saves nothing at depth 16 either way.
+- **CUDA graphs:** not debugged. The crash log ends at model setup.
+- **Next:** depth 24 at 524,288 tokens started at 00:18.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 5.51 h, $24.20.
