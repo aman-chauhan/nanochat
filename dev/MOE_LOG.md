@@ -1439,6 +1439,10 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - GPU idle since 06:12: the agent asks the user (in its session) how to fill Stage 3's second code-variant slot: by equal-step delta (`s2c_r25_hrms`), the rule as written (`s2c_relu2_edge_bias_step_3`), or a settings-only configuration; a second question, "Noise keep".
 - Pod 51.41 h, $225.68, against $199.55; gap $26.13. Disk 31%. `moe-tune` at `3cef38c`.
 
+### 2026-12-24 07:12: GPU idle an hour
+
+- The watcher fired: GPU idle since 06:12, the agent still waiting on its Stage 3 question to the user. Watcher re-armed.
+
 ## Speed study
 
 Separate from the study results. Nothing here changes a study run, and none of this code is in the pin. Time and cost so far: 9.42 h, $41.36.
