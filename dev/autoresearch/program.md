@@ -189,7 +189,7 @@ itself ended with Stage 1.
    `knobs.json` together (`git add nanochat/moe.py dev/autoresearch/knobs.json`), with the idea, the diagnostic that
    motivated it and the paper it came from, if any, in the message. Run with `--stage 2c`, tags `s2c_<name>`.
 4. **The runner's code gate** runs first, on CPU, uncharged: only `nanochat/moe.py` and `knobs.json` may differ from
-   the git tag `step4a-2c-base7`; everything must be committed; the dense and default-MoE golden tests must pass; a
+   the git tag `step4a-2c-base8`; everything must be committed; the dense and default-MoE golden tests must pass; a
    CPU smoke trial with your knobs must run. If it fails, the trial doesn't start: fix the code and try again (gate
    failures don't count as trials). It takes about 5 minutes when `moe.py` has changed. The gate also refuses any
    change inside a protected block.
@@ -206,10 +206,12 @@ itself ended with Stage 1.
    session reviews kept variants while you work and reports them to the user; the user decides on adoption after
    `FINAL.md`.
 
-**Stage 3: promote to full length (8 trials, about $22).** Pick the 8 best distinct configurations by half-length
+**Stage 3: promote to full length (8 trials, about $22; 9 with the user's addition below).** Pick the 8 best distinct configurations by half-length
 equal-time delta among guardrail-passing trials of Stages 1, 2 and 2c, always including Stage 2's final best and Stage 2c's
-final best if it kept a variant. At most 2 of the 8 may use a code variant (the runner enforces this). Run each at
-`--length full` (tags `s3_1` to `s3_8`). Then `--rank-check` (Spearman correlation between half and full rankings).
+final best if it kept a variant. At most 2 of the 8 may use a code variant (the runner enforces this). User, 2026-12-24 (tag `step4a-2c-base8`): a
+ninth trial, so both candidates for the second code slot run, `s2c_r25_hrms` (first by equal-step delta) and
+`s2c_relu2_edge_bias_step_3` (first by equal-time delta); the runner allows 3 code variants. Run each at
+`--length full` (tags `s3_1` to `s3_9`). Then `--rank-check` (Spearman correlation between half and full rankings).
 The **winner** is the configuration with the lowest full-length equal-time delta that beats the full-length baseline
 by at least its threshold (equal-time delta at most minus the threshold) and passes the guardrails (status `winner`). If none does, the winner is the pin, and Step 4 uses
 the pin's settings. If the rank correlation is below 0.5, say in `STAGE_3.md` that half-length screening did not
