@@ -1,4 +1,4 @@
 {
     "expert_init_scale": 1.0,
-    "expert_wd_mult": 2.0
+    "router_logit_scale": 0.5
 }
