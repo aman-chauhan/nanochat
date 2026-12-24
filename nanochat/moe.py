@@ -68,12 +68,14 @@ VARIANTS = {
     # router_wd: decoupled weight decay on the router's gate, applied in the balancing step (the router has none)
     "router_wd": {"rwd": (0.0, 0.01)},
     # expert_hidden_rmsnorm (DECO's NormSiLU, RMS part only): weight-free RMS norm of the hidden before relu^2
-    "expert_hidden_rmsnorm": {"hrms_scale": (0.25, 4.0), "hrms_where": ("routed", "both")},
+    # hrms_impl "detach": the same forward, with the RMS treated as a constant in backward (no second reduction over
+    # the hidden; s2c_r25_hrms helped at equal steps, -0.003627 vs -0.003299, but ran 1.9% slower)
+    "expert_hidden_rmsnorm": {"hrms_scale": (0.25, 4.0), "hrms_where": ("routed", "both"), "hrms_impl": ("norm", "detach")},
     # relu_p: relu(h)^p in place of relu^2; relu_impl "mul" computes p = 2.5 as r * r * sqrt(r) and p = 3 as r * r * r
     # (pow with a fractional power cost 2% step time at p = 2.5)
     "relu_p": {"relu_p": (1.0, 3.0), "relu_where": ("routed", "both"), "relu_impl": ("pow", "mul")},
     # router_wd + expert_hidden_rmsnorm together (the two first-pass near-misses)
-    "rwd_hrms": {"rwd": (0.0, 0.01), "hrms_scale": (0.25, 4.0), "hrms_where": ("routed", "both")},
+    "rwd_hrms": {"rwd": (0.0, 0.01), "hrms_scale": (0.25, 4.0), "hrms_where": ("routed", "both"), "hrms_impl": ("norm", "detach")},
     # router_zero_init (MSSP): router gate re-initialized uniform(+-rzi * s), near zero, after the default init
     "router_zero_init": {"rzi": (0.0, 0.05)},
     # gate_floor: a selected expert's gate is gf + (1 - gf) * s, so no selected expert's output collapses to zero
@@ -83,7 +85,7 @@ VARIANTS = {
     "gate_revive": {"rev_thr": (0.0, 0.9), "rev_step": (0.0, 0.1)},
     # qb_balance (MSSP / EQB): the selection bias moves qb_rate of the way to the bias that gives every expert exactly
     # K/E of the last micro-batch's tokens (a quantile of its margins), in place of the sign step
-    "qb_balance": {"qb_rate": (0.01, 1.0)},
+    "qb_balance": {"qb_rate": (0.01, 1.0), "qb_stride": (1, 64)},
     # edge_bias_step: the first and last MoE layers' balancing steps are ebs_mult times the others' (OLMoE layer 0)
     "edge_bias_step": {"ebs_mult": (1.0, 10.0)},
     # bias_clamp / bias_decay: the selection bias is clamped to +-bclamp, or shrunk by (1 - bdecay), every step
@@ -97,6 +99,12 @@ VARIANTS = {
     "act_fn": {"act": ("gelu", "silu", "leaky_relu2"), "leak": (0.0, 0.5), "act_where": ("routed", "both")},
     # global_aux (Demons, 2501.11873): balance loss with f_i and P_i over the whole micro-batch, not per sequence
     "global_aux": {"ga_coeff": (0.0, 0.01)},
+    # last_routed_boost: the last MoE layer's routed output times lrb (j7: routed/shared RMS ratio 0.44 there, 0.7-1.2
+    # elsewhere). A buffer on each router, 1 except the last layer's, set in the balancing step (which sees the order)
+    "last_routed_boost": {"lrb": (0.5, 4.0)},
+    # adaptive_bias_step: each layer's balancing step times clamp(max load / mean load, 1, abs_cap)^abs_gamma, so the
+    # most imbalanced layers (j7: layer 6 at 2.07) correct faster
+    "adaptive_bias_step": {"abs_gamma": (0.0, 4.0), "abs_cap": (1.0, 10.0)},
 }
 # Which variants include each idea: a variant that builds on a kept idea lists it here too.
 DV = ("default_vectors",)
@@ -116,6 +124,20 @@ RSN = ("routed_shared_norm",)
 WDI = ("w_down_init",)
 ACT = ("act_fn",)
 GA = ("global_aux",)
+LRB = ("last_routed_boost",)
+ABS = ("adaptive_bias_step",)
+# Built on the kept relu_p (s2c_relu_p2.5_mul: relu^2.5 via relu_impl "mul" in the routed experts): "relu_p+<idea>"
+# runs relu_p and <idea> together and takes both's arguments (give relu_p 2.5, relu_where "routed", relu_impl "mul").
+_ON_RELUP = {"router_wd": "RWD", "expert_hidden_rmsnorm": "HRMS", "router_zero_init": "RZI", "gate_floor": "GF",
+             "gate_revive": "REV", "qb_balance": "QB", "edge_bias_step": "EBS", "bias_clamp": "BCL", "bias_decay": "BDC",
+             "routed_shared_norm": "RSN", "w_down_init": "WDI", "global_aux": "GA", "last_routed_boost": "LRB",
+             "adaptive_bias_step": "ABS"}
+for _idea, _tuple in _ON_RELUP.items():
+    VARIANTS["relu_p+" + _idea] = {**VARIANTS["relu_p"], **VARIANTS[_idea]}
+    globals()[_tuple] += ("relu_p+" + _idea,)
+    RELUP += ("relu_p+" + _idea,)
+VARIANTS["relu_p+rwd_hrms"] = {**VARIANTS["relu_p"], **VARIANTS["rwd_hrms"]}  # the two first-pass near-misses on relu_p
+RWD, HRMS, RELUP = RWD + ("relu_p+rwd_hrms",), HRMS + ("relu_p+rwd_hrms",), RELUP + ("relu_p+rwd_hrms",)
 
 
 def check_variant(name, args="{}"):
@@ -255,7 +277,12 @@ def relu2(h):
 def variant_act(m, h):
     """The activation of a variant (relu^2 for the pin), for ExpertGroup.act and SharedExpert.act."""
     if m.variant in HRMS:
-        h = F.rms_norm(h, (h.size(-1),)) * m.variant_args.get("hrms_scale", 1.0)
+        if m.variant_args.get("hrms_impl", "norm") == "detach":
+            with torch.no_grad():
+                c = torch.rsqrt(h.float().square().mean(dim=-1, keepdim=True) + torch.finfo(h.dtype).eps) * m.variant_args.get("hrms_scale", 1.0)  # F.rms_norm's eps
+            h = h * c.to(h.dtype)
+        else:
+            h = F.rms_norm(h, (h.size(-1),)) * m.variant_args.get("hrms_scale", 1.0)
     if m.variant in RELUP:
         p = m.variant_args.get("relu_p", 2.0)
         if m.variant_args.get("relu_impl", "pow") == "mul" and p in (2.5, 3.0):
@@ -402,6 +429,8 @@ class MoE(nn.Module):
             torch.nn.init.uniform_(self.experts.w_down, -a, a)
             if self.variant_args.get("wdi_where", "routed") == "both":
                 torch.nn.init.uniform_(self.shared_expert.w_down.weight, -a, a)
+        if self.variant in LRB:  # routed-output multiplier; the balancing step sets the last layer's to lrb
+            self.router.register_buffer("v_lrb", torch.ones((), device=self.router.expert_bias.device), persistent=False)
         if self.variant in REV:  # gate-only logit bias and the step's gate sums, (E,) each; not saved in checkpoints
             E, dev = self.router.num_experts, self.router.expert_bias.device
             self.router.register_buffer("v_gbias", torch.zeros(E, device=dev), persistent=False)
@@ -430,6 +459,8 @@ class MoE(nn.Module):
                 ratio = shared.float().square().mean().sqrt() / (routed.float().square().mean().sqrt() + 1e-6)
                 ratio = ratio.clamp(0.25, 4.0).pow(self.variant_args.get("rsn_pow", 0.5))
             routed = routed * ratio.to(routed.dtype)
+        if self.variant in LRB:
+            routed = routed * self.router.v_lrb.to(routed.dtype)
         out = routed + shared
         if self.variant in GA and self.training and torch.is_grad_enabled():
             r = self.router
@@ -552,6 +583,12 @@ def update_expert_biases(routers, coeff=1e-3, rule="sign"):
         biases = biases + coeff * (mean_counts - counters) / mean_counts.clamp(min=1)
     else:
         raise ValueError(f"unknown balancing rule {rule}")
+    if variant in ABS:  # larger steps in the more imbalanced layers
+        imb = counters.max(dim=-1, keepdim=True).values / mean_counts.clamp(min=1)
+        mult = imb.clamp(1.0, vargs.get("abs_cap", 3.0)).pow(vargs.get("abs_gamma", 1.0))
+        biases = old_biases + (biases - old_biases) * mult
+    if variant in LRB:
+        routers[-1].v_lrb.fill_(vargs.get("lrb", 1.5))
     if variant in EBS:  # larger steps in the first and last MoE layers
         mult = torch.ones(len(routers), 1, device=biases.device)
         mult[0], mult[-1] = vargs.get("ebs_mult", 3.0), vargs.get("ebs_mult", 3.0)
@@ -559,11 +596,11 @@ def update_expert_biases(routers, coeff=1e-3, rule="sign"):
     if variant in QB:  # quantile-balanced target bias from the last micro-batch's scores, in place of the step
         rows = []
         for i, r in enumerate(routers):
-            s, b = r._v_qb_scores, old_biases[i]                                # (T, E), (E,)
+            s, b = r._v_qb_scores[::int(vargs.get("qb_stride", 8))], old_biases[i]  # every qb_stride-th token (T', E), (E,)
             sb = s + b
             top2 = sb.topk(2, dim=-1).values                                    # (T, 2)
             other = torch.where(sb >= top2[:, :1], top2[:, 1:2], top2[:, :1])   # max over the other experts
-            k = max(1, int(round((1 - r.top_k / r.num_experts) * s.size(0))))
+            k = max(1, int(round(r.top_k / r.num_experts * s.size(0))))        # the K/E quantile: e wins K/E of the tokens
             target = (other - s).kthvalue(k, dim=0).values                      # expert e wins iff b_e > other - s_e
             rows.append(b + vargs.get("qb_rate", 0.5) * (target - b))
         biases = torch.stack(rows)
