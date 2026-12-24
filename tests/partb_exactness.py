@@ -68,4 +68,5 @@ for compiled in [m == "compiled" for m in sys.argv[1:]] or (False, True):
     print(f"compiled={compiled}: count_sort identical={same(ref, cs)}  fused_grad identical={same(ref, fg)}  "
           f"muon_stacked identical={same(ref, stk)}  all_three identical={same(ref, all3)}  "
           f"dense_stacked identical={same(dref, dstk)}  recompute_act identical={same(ref, ract)}  "
-          f"pin_recompute_act identical={same(pin, pin_ract)}  loss {ref[0][-1]:.6f}")
+          f"pin_recompute_act identical={same(pin, pin_ract)}  "
+          f"recompute_loss_diff={max(abs(x - y) for x, y in zip(ref[0] + pin[0], ract[0] + pin_ract[0])):.2e}  loss {ref[0][-1]:.6f}")

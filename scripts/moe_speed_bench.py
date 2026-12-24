@@ -819,6 +819,7 @@ def build_training(c):
         functorch_config.activation_memory_budget = c["mem_budget"]
     import nanochat.moe as moe_module
     moe_module.RECOMPUTE_ACT = c.get("recompute_act", False) # the experts' relu^2 recomputed in backward (--moe-recompute-act)
+    assert not (c.get("recompute_act") and c["fp8_experts"]), "the recompute is not wired into the FP8 experts' forward"
     tokenizer = get_tokenizer()
     variant, cache, device_batch_size = c["variant"], c["cache"], c["device_batch_size"]
     moe = {} if variant == "dense" else dict(num_experts=8, top_k=1)

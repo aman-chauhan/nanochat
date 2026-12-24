@@ -232,8 +232,9 @@ def _save_matmuls_only():
 def expert_mlp(fn, *args):
     """fn(*args), an expert MLP. With RECOMPUTE_ACT it runs under selective activation checkpointing: the matmuls'
     outputs are saved and the rest, the activation, is recomputed in backward from them. Compiled, the activation's
-    input and output are both saved otherwise, so this frees one (rows, hidden) tensor per expert MLP. The same ops
-    run again on the same inputs, so the values are the same."""
+    input and output are both saved otherwise, so this frees one (rows, hidden) tensor per expert MLP; for the routed
+    experts the expert-sorted copy of their input is recomputed too (from the unsorted rows, which are saved anyway).
+    The same ops run again on the same inputs, so the values are the same."""
     if not (RECOMPUTE_ACT and torch.is_grad_enabled()):
         return fn(*args)
     return torch.utils.checkpoint.checkpoint(fn, *args, use_reentrant=False, context_fn=_save_matmuls_only)
@@ -298,14 +299,18 @@ class ExpertGroup(nn.Module):
         return relu2(h)
 
     # >>> protected: ExpertGroup.forward
-    def forward(self, x, num_tokens_per_expert):
+    def forward(self, x, num_tokens_per_expert, perm=None):
         # The casts here are the ones the run_experts_* functions would make (theirs become no-ops),
         # hoisted so nanochat/weight_cache.py can serve them once per step when its cache is on.
-        if x.is_cuda:
-            w_up, w_down = cast(self, "w_up", torch.bfloat16), cast(self, "w_down", torch.bfloat16)
-            return expert_mlp(lambda w1, w2, x, n: run_experts_grouped_mm(w1, w2, x, n, self.act), w_up, w_down, x, num_tokens_per_expert)
-        w_up, w_down = cast(self, "w_up", x.dtype), cast(self, "w_down", x.dtype)
-        return expert_mlp(lambda w1, w2, x, n: run_experts_for_loop(w1, w2, x, n, self.act), w_up, w_down, x, num_tokens_per_expert)
+        # perm = (order, inverse): x is not yet expert-sorted, and the sort runs inside expert_mlp, so that with
+        # RECOMPUTE_ACT the sorted copy is recomputed in backward rather than saved
+        run = run_experts_grouped_mm if x.is_cuda else run_experts_for_loop
+        dtype = torch.bfloat16 if x.is_cuda else x.dtype
+        w_up, w_down = cast(self, "w_up", dtype), cast(self, "w_down", dtype)
+        if perm is None:
+            return expert_mlp(lambda w1, w2, x, n: run(w1, w2, x, n, self.act), w_up, w_down, x, num_tokens_per_expert)
+        return expert_mlp(lambda w1, w2, x, n, o, i: run(w1, w2, Permute.apply(x, o, i), n, self.act),
+                          w_up, w_down, x, num_tokens_per_expert, *perm)
     # <<< protected
 
 
@@ -425,7 +430,8 @@ class MoE(nn.Module):
             scores_sorted = scores_sorted * self.routed_scale
         # One row per (token, slot), in that flat order. With K=1 this is x_flat itself.
         x_slots = x_flat if self.top_k == 1 else x_flat.unsqueeze(1).expand(-1, self.top_k, -1).reshape(-1, D)
-        routed_input = Permute.apply(x_slots, order, inverse)                         # (T*K, D)
+        # (with RECOMPUTE_ACT the experts sort x_slots themselves, inside their recomputed part)
+        routed_input = None if RECOMPUTE_ACT else Permute.apply(x_slots, order, inverse)  # (T*K, D)
 
         # Shared expert: launched before the routed experts since it has no
         # data dependency on the routing — the kernels can overlap on the GPU
@@ -433,7 +439,10 @@ class MoE(nn.Module):
             shared_output = self.shared_expert(x_flat)
 
         # Expert MLPs on the expert-sorted rows, gated by their scores on the way out
-        routed_output = self.experts(routed_input, num_tokens_per_expert)  # (T*K, D)
+        if RECOMPUTE_ACT:
+            routed_output = self.experts(x_slots, num_tokens_per_expert, perm=(order, inverse))  # (T*K, D)
+        else:
+            routed_output = self.experts(routed_input, num_tokens_per_expert)  # (T*K, D)
         self.observe(routed_output, num_tokens_per_expert)
         routed_output = routed_output * scores_sorted.unsqueeze(-1).to(routed_output.dtype)
 

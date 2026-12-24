@@ -99,8 +99,15 @@ def test_part_b_ideas_are_bit_identical(mode):
     r = subprocess.run([sys.executable, "tests/partb_exactness.py", mode], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr[-2000:]
     line = [l for l in r.stdout.splitlines() if l.startswith("compiled=")][0]
-    for name in ("count_sort", "fused_grad", "muon_stacked", "all_three", "dense_stacked", "recompute_act", "pin_recompute_act"):
+    for name in ("count_sort", "fused_grad", "muon_stacked", "all_three", "dense_stacked"):
         assert f"{name} identical=True" in line, line
+    # --moe-recompute-act: the same ops on the same values, so identical in eager mode. Compiled, the expert-sorted
+    # input's recompute changes the order in which its input's three gradients (routed, shared, router) are summed:
+    # one-ulp bf16 differences from step 2 on (the experts' output projections start at zero), so only the losses agree
+    if mode == "eager":
+        for name in ("recompute_act", "pin_recompute_act"):
+            assert f"{name} identical=True" in line, line
+    assert float(line.split("recompute_loss_diff=")[1].split()[0]) < 1e-3, line
 
 
 def test_moe_diag_reads_fused_grad_buffers():
