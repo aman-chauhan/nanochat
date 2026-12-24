@@ -103,7 +103,7 @@ def model_shape(depth):
 
 def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off", rep=0, device_batch_size=None,
            deterministic=False, tokens_per_step=None, kv_heads=None, count_sort=False, fused_grad=False, compile_mode="default",
-           muon_stacked=False):
+           muon_stacked=False, mem_budget=None):
     """One training configuration for a worker. fp8: "none", "all" (base_train --fp8), or a comma list of
     FP8_SCOPES to convert only those Linear layers. rep numbers repeat processes. tokens_per_step sets the
     micro-steps (accum); by default it is ACCUM micro-steps of the device batch."""
@@ -119,7 +119,7 @@ def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off"
     return dict(variant=variant, depth=depth, fp8=fp8, fp8_experts=fp8_experts, cache=cache, rep=rep,
                 device_batch_size=dbs, warmup=d["warmup"], timed=d["timed"], deterministic=deterministic,
                 accum=tokens // micro, kv_heads=kv, count_sort=count_sort, fused_grad=fused_grad, compile_mode=compile_mode,
-                muon_stacked=muon_stacked)
+                muon_stacked=muon_stacked, **({} if mem_budget is None else dict(mem_budget=mem_budget)))
 
 
 def config_tag(c):
@@ -149,6 +149,8 @@ def config_tag(c):
         parts.append("mstack")
     if c.get("compile_mode", "default") != "default":
         parts.append("cg")
+    if c.get("mem_budget") is not None:
+        parts.append(f"mb{c['mem_budget']:g}")
     if c.get("deterministic"):
         parts.append("det")
     if c["rep"]:
@@ -809,6 +811,9 @@ def build_training(c):
     cuda_sync = torch.cuda.synchronize if device.type == "cuda" else (lambda: None)
     torch._dynamo.config.capture_scalar_outputs = True
     torch._dynamo.config.recompile_limit = 16
+    if c.get("mem_budget") is not None: # the compiler saves at most this share of its default activations, recomputing the rest
+        import torch._functorch.config as functorch_config
+        functorch_config.activation_memory_budget = c["mem_budget"]
     tokenizer = get_tokenizer()
     variant, cache, device_batch_size = c["variant"], c["cache"], c["device_batch_size"]
     moe = {} if variant == "dense" else dict(num_experts=8, top_k=1)
@@ -1613,7 +1618,7 @@ def run_pin_part(args, sh):
     d = args.depth
     cfg = lambda v, kw, **extra: config(v, depth=d, cache="compiled", **kw, **extra)
     tag = lambda v, kw: config_tag(cfg(v, kw))
-    items = (("dense", {}), ("port-exact", {}), ("port-exact", PIN_KW))
+    items = (("dense", {}), ("port-exact", {}), ("port-exact", PIN_KW)) + mem_budget_items(args)
     shape = tag("dense", {})[len("dense"):].lstrip("_").replace("_cache-compiled", "") or f"d{d}"
     path = os.path.join(args.out_dir, f"report_pin_{shape}.json")
     rep = {}
@@ -1637,10 +1642,15 @@ def run_pin_part(args, sh):
             continue
         ratio = "" if v == "dense" or failed(dense) else f"{x['ms_per_step'] / dense['ms_per_step']:.4f}x"
         vs = f"{x['ms_per_step'] - base['ms_per_step']:+.1f}" if kw and not failed(base) else ""
-        print(f"  {name:<44}{x['ms_per_step']:>9.1f}{x['spread']:>8.1f}{ratio:>11}{vs:>15}{x['peak_allocated_gib']:>10}")
+        print(f"  {name:<44}{x['ms_per_step']:>9.1f}{x['spread']:>8.1f}{ratio:>11}{vs:>15}{str(x['peak_allocated_gib']):>10}")
     pi = rep["pin_identical"]
     print(f"  Deterministic control (port-exact twice) repeatable: {rep['control_repeatable']}")
     print("  Pin bit-identical to port-exact: " + (f"failed: {pi['failed']}" if failed(pi) else f"{pi['identical']} (loss diff {pi['loss_diff']:.2e})"))
+
+
+def mem_budget_items(args):
+    """The pin again at each --mem-budgets value (the compiler's activation_memory_budget)."""
+    return tuple(("port-exact", dict(PIN_KW, mem_budget=float(b))) for b in (args.mem_budgets or "").split(",") if b)
 
 
 MEMORY_STEPS = 2 # the second step is the first with the optimizer's state in memory
@@ -1695,7 +1705,7 @@ def worker_memory(c, out_dir, steps=MEMORY_STEPS):
 def run_memory_part(args, sh):
     """Dense and the pin at --depth, --device-batch-size and --tokens-per-step: does it fit, and what is live at the
     peak or when memory runs out. A worker that runs out of memory still writes its report."""
-    cfgs = [config("dense", depth=args.depth, cache="compiled"), config("port-exact", depth=args.depth, cache="compiled", **PIN_KW)]
+    cfgs = [config(v, depth=args.depth, cache="compiled", **kw) for v, kw in (("dense", {}), ("port-exact", PIN_KW)) + mem_budget_items(args)]
     print(f"\nMemory, depth {args.depth} ({MEMORY_STEPS} steps each, allocator history recorded):")
     for c in cfgs:
         r = attempt(lambda: run_worker("memory", c, args.out_dir))
@@ -1722,6 +1732,7 @@ def main():
     p.add_argument("--tokens-per-step", type=int, default=None, help="tokens per optimizer step (sets the micro-steps); shows in file names")
     p.add_argument("--kv-heads", type=int, default=None, help="GQA: key/value heads (default: one per head, as base_train); shows in file names")
     p.add_argument("--short", action="store_true", help="stack-steps: dense and stack only (BF16)")
+    p.add_argument("--mem-budgets", type=str, default=None, help="pin, memory: also run the pin at each of these activation memory budgets, e.g. 0.9,0.8")
     p.add_argument("--candidates", type=str, default=None, help="determinism: comma list of labels to test, e.g. stack_cache-compiled")
     p.add_argument("--smoke", action="store_true", help="tiny shapes on CPU: verify and layer timing only")
     p.add_argument("--out-dir", type=str, default="run_records/moe_speed")

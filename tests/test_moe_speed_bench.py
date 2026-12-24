@@ -32,7 +32,7 @@ def test_pin_part_end_to_end(tmp_path):
     import json
     import scripts.moe_speed_bench as b
     class Args:
-        out_dir, reps, no_profile, depth = str(tmp_path), 1, True, 2
+        out_dir, reps, no_profile, depth, mem_budgets = str(tmp_path), 1, True, 2, None
     b.run_pin_part(Args, None)
     r = json.loads((tmp_path / "report_pin_d2.json").read_text())
     assert set(r["timing"]) == {"dense_d2_cache-compiled", "port-exact_d2_cache-compiled", "port-exact_d2_cache-compiled_count_fgrad"}
@@ -269,6 +269,11 @@ def test_select_candidates():
     assert b.select_candidates("stack_cache-compiled") == [("stack", "compiled")]
     assert b.select_candidates("stack,exact") == [("exact", "off"), ("stack", "off")]
     assert b.select_candidates("port-exact_cache-compiled_count_fgrad") == [("port-exact", "compiled", b.PIN_KW)]
+    class Args:
+        mem_budgets = "0.9,0.8"
+    assert [b.config_tag(b.config(v, depth=24, cache="compiled", **kw)) for v, kw in b.mem_budget_items(Args)] == [
+        "port-exact_d24_cache-compiled_count_fgrad_mb0.9", "port-exact_d24_cache-compiled_count_fgrad_mb0.8"]
+    assert "mem_budget" not in b.config("dense") # earlier configs and file names unchanged
     assert ("port-exact", "compiled", {}) in b.candidates() and b.PIN_KW == dict(count_sort=True, fused_grad=True)
     with pytest.raises(AssertionError):
         b.select_candidates("stack_cache-eager")
