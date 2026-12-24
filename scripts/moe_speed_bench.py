@@ -57,6 +57,7 @@ direct test of the FP8 suspicion: does torch.compile compute the same FP8 scale 
 Writes run_records/moe_speed/*.json and prints a summary.
 """
 import os
+import pickle
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True") # same as base_train
 import argparse
 import gzip
@@ -993,6 +994,9 @@ def run_worker(kind, c, out_dir="run_records/moe_speed", steps=3, profile=False,
         raise WorkerFailed(f"{name}: exit {r.returncode}: {last.strip()[:300]}")
     if kind in ("train_hash", "survey"):
         out = json.loads(r.stdout.strip().splitlines()[-1])
+    elif kind == "memory":
+        with open(os.path.join(out_dir, f"memory_{config_tag(c)}.json")) as f:
+            out = json.load(f)
     else:
         with open(os.path.join(out_dir, f"step_{config_tag(c)}.json")) as f:
             out = json.load(f)
@@ -1458,10 +1462,19 @@ DIVERGENCE_FACTOR = 2.0 # fast path: a change may diverge from the pinned code b
 FAST_PATH_STEPS = 50
 DETERMINISM_CANDIDATES = [("exact", "off"), ("fused", "off"), ("exact", "compiled")] + [(v, "off") for v in CANDIDATES] \
     + [("stack", "compiled"), ("port", "compiled"), ("port-exact", "compiled")] # port: the stack as ported into moe.py (--moe-fast)
+PIN_KW = dict(count_sort=True, fused_grad=True) # the Step 4 pin: port-exact + count sort + fused grad, compiled weight cache
+DETERMINISM_CANDIDATES += [("port-exact", "compiled", PIN_KW)]
 
 
-def candidate_label(v, cache):
-    return v + ("" if cache == "off" else f"_cache-{cache}")
+def candidate_label(v, cache, kw=None):
+    kw = kw or {}
+    return v + ("" if cache == "off" else f"_cache-{cache}") + ("_count" if kw.get("count_sort") else "") \
+        + ("_fgrad" if kw.get("fused_grad") else "")
+
+
+def candidates():
+    """DETERMINISM_CANDIDATES as (variant, cache, options) triples."""
+    return [(vc[0], vc[1], vc[2] if len(vc) > 2 else {}) for vc in DETERMINISM_CANDIDATES]
 
 
 def select_candidates(spec):
@@ -1511,8 +1524,8 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
     rep["cost_ms"] = {k: (v if failed(v) else v["ms_per_step"]) for k, v in t.items()}
     save()
     # deterministic training: is the pinned code repeatable? If so, is each change bit-identical to it?
-    det = lambda v, cache="off": attempt(lambda: run_worker("train_hash", config(v, depth=depth, cache=cache, deterministic=True),
-                                                            args.out_dir, steps=3))
+    det = lambda v, cache="off", kw={}: attempt(lambda: run_worker("train_hash", config(v, depth=depth, cache=cache, deterministic=True, **kw),
+                                                                   args.out_dir, steps=3))
     loss_diff = lambda a, b: max(abs(x - y) for x, y in zip(a["losses"], b["losses"]))
     r1, r2 = det("reference"), det("reference")
     if failed(r1) or failed(r2):
@@ -1521,13 +1534,13 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
         rep["det_repeatable"], rep["det_control_loss_diff"] = r1["hash"] == r2["hash"], loss_diff(r1, r2)
     save()
     if rep["det_repeatable"]:
-        for v, cache in DETERMINISM_CANDIDATES:
-            r = det(v, cache)
-            rep["det"][label(v, cache)] = r if failed(r) else dict(identical=r["hash"] == r1["hash"], loss_diff=loss_diff(r, r1))
+        for v, cache, kw in candidates():
+            r = det(v, cache, kw)
+            rep["det"][label(v, cache, kw)] = r if failed(r) else dict(identical=r["hash"] == r1["hash"], loss_diff=loss_diff(r, r1))
             save()
     # fast path: the real kernels, fast_steps steps; the pinned code three times is the control
-    fast = lambda v, cache, lab: attempt(lambda: run_worker("train_hash", config(v, depth=depth, cache=cache), args.out_dir,
-                                                            steps=fast_steps, label=f"{lab}_d{depth}"))
+    fast = lambda v, cache, lab, kw={}: attempt(lambda: run_worker("train_hash", config(v, depth=depth, cache=cache, **kw), args.out_dir,
+                                                                   steps=fast_steps, label=f"{lab}_d{depth}"))
     refs = [r for r in (fast("reference", "off", f"reference_{i}") for i in range(3)) if not failed(r)]
     if len(refs) < 2:
         rep["fast_control"] = {"failed": f"only {len(refs)} of 3 control runs finished"}
@@ -1536,12 +1549,12 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
         ctrl = {k: max(pp[k] for pp in pairs) for k in ("weights", "loss")}
         rep["fast_control"] = dict(pairs=pairs, max=ctrl)
         save()
-        for v, cache in DETERMINISM_CANDIDATES:
-            r = fast(v, cache, label(v, cache))
+        for v, cache, kw in candidates():
+            r = fast(v, cache, label(v, cache, kw), kw)
             if not failed(r):
                 r = divergence(r, refs[0])
                 r["passed"] = r["weights"] <= DIVERGENCE_FACTOR * ctrl["weights"] and r["loss"] <= DIVERGENCE_FACTOR * ctrl["loss"]
-            rep["fast"][label(v, cache)] = r
+            rep["fast"][label(v, cache, kw)] = r
             save()
     save()
 
@@ -1563,7 +1576,7 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
     else:
         print(f"  Deterministic training, 3 steps: pinned code repeatable: {rep['det_repeatable']} (loss diff {rep['det_control_loss_diff']:.1e})")
     for n, r in rep["det"].items():
-        print(f"    {n:<22} " + (f"failed: {r['failed']}" if failed(r) else
+        print(f"    {n:<38} " + (f"failed: {r['failed']}" if failed(r) else
                                   f"bit-identical to the pinned code: {r['identical']} (loss diff {r['loss_diff']:.1e})"))
     if failed(rep["fast_control"]):
         print(f"  Fast path, {fast_steps} steps: control failed: {rep['fast_control']['failed']}")
@@ -1573,13 +1586,13 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
               f"weights {c['weights']:.2e}, loss {c['loss']:.2e}. PASS = at most {DIVERGENCE_FACTOR}x both:")
         for n, d in rep["fast"].items():
             if failed(d):
-                print(f"    {n:<22} failed: {d['failed']}")
+                print(f"    {n:<38} failed: {d['failed']}")
                 continue
-            print(f"    {n:<22} {'PASS' if d['passed'] else 'FAIL'}  weights {d['weights']:.2e} ({d['weights'] / max(c['weights'], 1e-30):.2f}x),"
+            print(f"    {n:<38} {'PASS' if d['passed'] else 'FAIL'}  weights {d['weights']:.2e} ({d['weights'] / max(c['weights'], 1e-30):.2f}x),"
                   f" loss {d['loss']:.2e} ({d['loss'] / max(c['loss'], 1e-30):.2f}x)")
     print("  Rule C2: a change qualifies if bit-identical under deterministic training, or if it passes the fast path.")
-    for v, cache in DETERMINISM_CANDIDATES:
-        n = label(v, cache)
+    for v, cache, kw in candidates():
+        n = label(v, cache, kw)
         dr, fr = rep["det"].get(n, {}), rep["fast"].get(n, {})
         if dr.get("identical") or fr.get("passed"):
             verdict = "qualifies"
@@ -1587,15 +1600,124 @@ def run_determinism_part(args, sh, fast_steps=FAST_PATH_STEPS):
             verdict = "not tested (failed or skipped)"
         else:
             verdict = "does not qualify"
-        print(f"    {n:<22} {verdict}")
+        print(f"    {n:<38} {verdict}")
 
+
+# -----------------------------------------------------------------------------
+# Part "pin" (Step 4): the pinned speed code at one shape, and part "memory": what fills the GPU
+
+def run_pin_part(args, sh):
+    """Dense, port-exact, and port-exact with count sort and fused grad (the Step 4 pin), timed with the compiled weight
+    cache at --depth, --device-batch-size and --tokens-per-step, with peak memory; and whether the pin is bit-identical
+    to port-exact by deterministic training (port-exact twice is the control)."""
+    d = args.depth
+    cfg = lambda v, kw, **extra: config(v, depth=d, cache="compiled", **kw, **extra)
+    tag = lambda v, kw: config_tag(cfg(v, kw))
+    items = (("dense", {}), ("port-exact", {}), ("port-exact", PIN_KW))
+    shape = tag("dense", {})[len("dense"):].lstrip("_").replace("_cache-compiled", "") or f"d{d}"
+    path = os.path.join(args.out_dir, f"report_pin_{shape}.json")
+    rep = {}
+    save = lambda: dump(rep, path)
+    st = time_configs([cfg(v, kw) for v, kw in items], args, save=lambda out: (rep.update(timing=step_summary(out)), save()))
+    det = lambda v, kw: attempt(lambda: run_worker("train_hash", cfg(v, kw, deterministic=True), args.out_dir, steps=3))
+    ctrl = [det("port-exact", {}), det("port-exact", {})]
+    rep["control_repeatable"] = None if any(failed(r) for r in ctrl) else ctrl[0]["hash"] == ctrl[1]["hash"]
+    r = det("port-exact", PIN_KW)
+    rep["pin_identical"] = r if failed(r) or failed(ctrl[0]) else dict(
+        identical=r["hash"] == ctrl[0]["hash"], loss_diff=max(abs(x - y) for x, y in zip(r["losses"], ctrl[0]["losses"])))
+    save()
+    dense, base = st[tag("dense", {})], st[tag("port-exact", {})]
+    tokens = next((x["tokens_per_step"] for x in st.values() if not failed(x)), 0)
+    print(f"\nStep 4 pin, depth {d}, {tokens:,} tokens per step, weight cache (compiled), {args.reps} processes each.")
+    print(f"  {'version':<44}{'ms':>9}{'spread':>8}{'MoE/dense':>11}{'vs port-exact':>15}{'peak GiB':>10}")
+    for v, kw in items:
+        x, name = st[tag(v, kw)], tag(v, kw)
+        if failed(x):
+            print(f"  {name:<44}failed: {x['failed']}")
+            continue
+        ratio = "" if v == "dense" or failed(dense) else f"{x['ms_per_step'] / dense['ms_per_step']:.4f}x"
+        vs = f"{x['ms_per_step'] - base['ms_per_step']:+.1f}" if kw and not failed(base) else ""
+        print(f"  {name:<44}{x['ms_per_step']:>9.1f}{x['spread']:>8.1f}{ratio:>11}{vs:>15}{x['peak_allocated_gib']:>10}")
+    pi = rep["pin_identical"]
+    print(f"  Deterministic control (port-exact twice) repeatable: {rep['control_repeatable']}")
+    print("  Pin bit-identical to port-exact: " + (f"failed: {pi['failed']}" if failed(pi) else f"{pi['identical']} (loss diff {pi['loss_diff']:.2e})"))
+
+
+MEMORY_STEPS = 2 # the second step is the first with the optimizer's state in memory
+
+
+def live_blocks(snap):
+    """Allocated blocks of a CUDA memory snapshot, grouped by the first nanochat or compiled-code frame of their
+    allocation (blocks allocated before recording started have no frames) and by size."""
+    by_site, by_size, total = {}, {}, 0
+    for seg in snap["segments"]:
+        for b in seg["blocks"]:
+            if b["state"] != "active_allocated":
+                continue
+            size = b.get("requested_size") or b["size"]
+            frames = b.get("frames") or []
+            site = next((f"{os.path.basename(f['filename'])}:{f['line']} {f['name']}" for f in frames
+                         if "nanochat" in f["filename"] or "torchinductor" in f["filename"] or "/scripts/" in f["filename"]),
+                        "before recording" if not frames else "other")
+            for k, dd in ((site, by_site), (size, by_size)):
+                n, t = dd.get(k, (0, 0))
+                dd[k] = (n + 1, t + size)
+            total += size
+    top = lambda dd: [dict(key=k, count=n, gib=round(t / 2**30, 3)) for k, (n, t) in sorted(dd.items(), key=lambda kv: -kv[1][1])[:25]]
+    return dict(live_gib=round(total / 2**30, 3), by_site=top(by_site), by_size=top(by_size))
+
+
+def worker_memory(c, out_dir, steps=MEMORY_STEPS):
+    """Train `steps` steps with the allocator's history recorded. On an out-of-memory error, an observer takes the
+    snapshot before anything is freed, so the report shows what was live when memory ran out; otherwise it shows what
+    is live after the last step, with the peak. The full snapshot is kept for torch.cuda.memory's viewer."""
+    _, train_step = build_training(c)
+    snaps = []
+    torch._C._cuda_attach_out_of_memory_observer(lambda *a: snaps.append(torch.cuda.memory._snapshot()))
+    torch.cuda.memory._record_memory_history(max_entries=200_000, stacks="python")
+    oom = None
+    try:
+        for s in range(steps):
+            train_step(s)
+    except torch.OutOfMemoryError as e:
+        oom = next((l for l in str(e).splitlines() if l.strip()), "")[:400]
+    snap = snaps[0] if snaps else torch.cuda.memory._snapshot()
+    torch.cuda.memory._record_memory_history(enabled=None)
+    gib = lambda f: round(f() / 2**30, 2)
+    res = dict(config=c, oom=oom, peak_allocated_gib=gib(torch.cuda.max_memory_allocated),
+               total_gib=gib(lambda: torch.cuda.get_device_properties(0).total_memory), **live_blocks(snap))
+    name = f"memory_{config_tag(c)}"
+    with gzip.open(os.path.join(out_dir, name + ".pickle.gz"), "wb") as f:
+        pickle.dump(snap, f)
+    dump(res, os.path.join(out_dir, name + ".json"))
+
+
+def run_memory_part(args, sh):
+    """Dense and the pin at --depth, --device-batch-size and --tokens-per-step: does it fit, and what is live at the
+    peak or when memory runs out. A worker that runs out of memory still writes its report."""
+    cfgs = [config("dense", depth=args.depth, cache="compiled"), config("port-exact", depth=args.depth, cache="compiled", **PIN_KW)]
+    print(f"\nMemory, depth {args.depth} ({MEMORY_STEPS} steps each, allocator history recorded):")
+    for c in cfgs:
+        r = attempt(lambda: run_worker("memory", c, args.out_dir))
+        path = os.path.join(args.out_dir, f"memory_{config_tag(c)}.json")
+        if not os.path.exists(path):
+            print(f"  {config_tag(c)}: no report ({r.get('failed') if failed(r) else 'unknown'})")
+            continue
+        with open(path) as f:
+            m = json.load(f)
+        print(f"  {config_tag(c)}: " + (f"OUT OF MEMORY: {m['oom']}" if m["oom"] else "fits")
+              + f"; peak allocated {m['peak_allocated_gib']} GiB of {m['total_gib']}; live at the snapshot {m['live_gib']} GiB")
+        for k in ("by_site", "by_size"):
+            print(f"    largest live groups {k.replace('_', ' ')}:")
+            for g in m[k][:12]:
+                print(f"      {g['gib']:>8.3f} GiB  {g['count']:>5}x  {g['key']}")
 
 # -----------------------------------------------------------------------------
 
 def main():
     p = argparse.ArgumentParser(description="Speed checks for the MoE dispatch rewrite and the weight cache")
     p.add_argument("--part", choices=["dispatch", "weight-cache", "rounding", "determinism", "steps", "fp8-layers", "fp8-experts",
-                                      "stack-steps", "partb", "mstack"], default="dispatch")
+                                      "stack-steps", "partb", "mstack", "pin", "memory"], default="dispatch")
     p.add_argument("--device-batch-size", type=int, default=None, help="override the depth's default (e.g. after an out-of-memory error); shows in file names")
     p.add_argument("--tokens-per-step", type=int, default=None, help="tokens per optimizer step (sets the micro-steps); shows in file names")
     p.add_argument("--kv-heads", type=int, default=None, help="GQA: key/value heads (default: one per head, as base_train); shows in file names")
@@ -1606,7 +1728,7 @@ def main():
     p.add_argument("--reps", type=int, default=2, help="timing processes per configuration")
     p.add_argument("--depth", type=int, default=16, choices=sorted(DEPTH_DEFAULTS), help="model depth for the parts that take it")
     p.add_argument("--no-profile", action="store_true")
-    p.add_argument("--worker", choices=["step", "train_hash", "survey"], help="internal")
+    p.add_argument("--worker", choices=["step", "train_hash", "survey", "memory"], help="internal")
     p.add_argument("--config", type=str, help="internal: JSON from config()")
     p.add_argument("--steps", type=int, default=3, help="internal")
     p.add_argument("--label", type=str, help="internal")
@@ -1619,6 +1741,8 @@ def main():
         return worker_survey(json.loads(args.config))
     if args.worker == "step":
         return worker_step(json.loads(args.config), args.out_dir, not args.no_profile)
+    if args.worker == "memory":
+        return worker_memory(json.loads(args.config), args.out_dir)
 
     os.makedirs(args.out_dir, exist_ok=True)
     OVERRIDES.update(device_batch_size=args.device_batch_size, tokens_per_step=args.tokens_per_step, kv_heads=args.kv_heads)
@@ -1647,6 +1771,10 @@ def main():
         return run_partb_part(args, sh)
     if args.part == "mstack":
         return run_mstack_part(args, sh)
+    if args.part == "pin":
+        return run_pin_part(args, sh)
+    if args.part == "memory":
+        return run_memory_part(args, sh)
     report = {"verify": verify(sh)}
     if not args.smoke:
         report["verify"].update(verify_training())

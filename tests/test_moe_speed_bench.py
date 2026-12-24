@@ -26,6 +26,34 @@ def test_classify_with_casts(kernel, op, expected):
     assert classify_with_casts(kernel, op, []) == expected
 
 
+def test_pin_part_end_to_end(tmp_path):
+    # dense, port-exact and the pin (port-exact + count sort + fused grad) with the compiled cache, on CPU at depth 2;
+    # on CPU the pin is bit-identical to port-exact (deterministic training)
+    import json
+    import scripts.moe_speed_bench as b
+    class Args:
+        out_dir, reps, no_profile, depth = str(tmp_path), 1, True, 2
+    b.run_pin_part(Args, None)
+    r = json.loads((tmp_path / "report_pin_d2.json").read_text())
+    assert set(r["timing"]) == {"dense_d2_cache-compiled", "port-exact_d2_cache-compiled", "port-exact_d2_cache-compiled_count_fgrad"}
+    assert all(not b.failed(v) and v["ms_per_step"] > 0 for v in r["timing"].values())
+    assert r["control_repeatable"] and r["pin_identical"]["identical"]
+
+
+def test_live_blocks_groups_a_snapshot():
+    import scripts.moe_speed_bench as b
+    fr = lambda f, line, name: dict(filename=f, line=line, name=name)
+    snap = {"segments": [{"blocks": [
+        dict(state="active_allocated", size=2**30, requested_size=2**30, frames=[fr("/x/torch/a.py", 1, "f"), fr("/w/nanochat/moe.py", 9, "act")]),
+        dict(state="active_allocated", size=2**30, requested_size=2**30, frames=[fr("/w/nanochat/moe.py", 9, "act")]),
+        dict(state="inactive", size=2**31, frames=[]),
+        dict(state="active_allocated", size=2**29, frames=[])]}]}
+    r = b.live_blocks(snap)
+    assert r["live_gib"] == 2.5
+    assert r["by_site"][0] == dict(key="moe.py:9 act", count=2, gib=2.0) and r["by_site"][1]["key"] == "before recording"
+    assert r["by_size"][0] == dict(key=2**30, count=2, gib=2.0)
+
+
 @pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="CPU torch.compile needs setuptools")
 def test_smoke_verify_and_layer_timing():
     import scripts.moe_speed_bench as b
@@ -240,6 +268,8 @@ def test_select_candidates():
     import scripts.moe_speed_bench as b
     assert b.select_candidates("stack_cache-compiled") == [("stack", "compiled")]
     assert b.select_candidates("stack,exact") == [("exact", "off"), ("stack", "off")]
+    assert b.select_candidates("port-exact_cache-compiled_count_fgrad") == [("port-exact", "compiled", b.PIN_KW)]
+    assert ("port-exact", "compiled", {}) in b.candidates() and b.PIN_KW == dict(count_sort=True, fused_grad=True)
     with pytest.raises(AssertionError):
         b.select_candidates("stack_cache-eager")
 
