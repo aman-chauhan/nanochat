@@ -99,7 +99,7 @@ def test_part_b_ideas_are_bit_identical(mode):
     r = subprocess.run([sys.executable, "tests/partb_exactness.py", mode], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr[-2000:]
     line = [l for l in r.stdout.splitlines() if l.startswith("compiled=")][0]
-    for name in ("count_sort", "fused_grad", "muon_stacked", "all_three", "dense_stacked"):
+    for name in ("count_sort", "fused_grad", "muon_stacked", "all_three", "dense_stacked", "recompute_act", "pin_recompute_act"):
         assert f"{name} identical=True" in line, line
 
 

@@ -274,6 +274,13 @@ def test_select_candidates():
     assert [b.config_tag(b.config(v, depth=24, cache="compiled", **kw)) for v, kw in b.mem_budget_items(Args)] == [
         "port-exact_d24_cache-compiled_count_fgrad_mb0.9", "port-exact_d24_cache-compiled_count_fgrad_mb0.8"]
     assert "mem_budget" not in b.config("dense") # earlier configs and file names unchanged
+    Args.recompute_act = True
+    assert [b.config_tag(b.config(v, depth=24, cache="compiled", **kw)) for v, kw in b.mem_budget_items(Args)][2:] == [
+        "port-exact_d24_cache-compiled_count_fgrad_ract", "port-exact_d24_cache-compiled_count_fgrad_mb0.9_ract",
+        "port-exact_d24_cache-compiled_count_fgrad_mb0.8_ract"]
+    assert "recompute_act" not in b.config("dense")
+    assert b.select_candidates("port-exact_cache-compiled_count_fgrad_ract,port-exact_cache-compiled_count_fgrad_mb0.9") == [
+        ("port-exact", "compiled", dict(b.PIN_KW, recompute_act=True)), ("port-exact", "compiled", dict(b.PIN_KW, mem_budget=0.9))]
     assert ("port-exact", "compiled", {}) in b.candidates() and b.PIN_KW == dict(count_sort=True, fused_grad=True)
     with pytest.raises(AssertionError):
         b.select_candidates("stack_cache-eager")

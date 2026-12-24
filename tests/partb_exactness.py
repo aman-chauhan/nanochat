@@ -3,6 +3,7 @@ weights are cast (and so cached, and so fused_grad applies). Prints one line per
 import torch
 from nanochat.gpt import GPT, GPTConfig
 from nanochat import weight_cache
+import nanochat.moe as moe_module
 
 def build(dense=False, **kw):
     torch.manual_seed(0)
@@ -13,7 +14,8 @@ def build(dense=False, **kw):
     m.to_empty(device="cpu"); m.init_weights()
     return m
 
-def train(m, compiled, fused=False, cache=False, stacked=False, steps=3, accum=3):
+def train(m, compiled, fused=False, cache=False, stacked=False, steps=3, accum=3, recompute=False):
+    moe_module.RECOMPUTE_ACT = recompute
     if cache or fused:
         weight_cache.enable(m, fused_grad=fused)
         assert not fused or len(m._main_grads) == 4, getattr(m, '_main_grads', None) # 2 layers x (w_up, w_down)
@@ -54,9 +56,16 @@ for compiled in [m == "compiled" for m in sys.argv[1:]] or (False, True):
     torch._dynamo.reset()
     all3 = train(build(moe_count_sort=True), compiled, fused=True, stacked=True)
     torch._dynamo.reset()
+    pin = train(build(moe_count_sort=True), compiled, fused=True)
+    torch._dynamo.reset()
+    pin_ract = train(build(moe_count_sort=True), compiled, fused=True, recompute=True)
+    torch._dynamo.reset()
+    ract = train(build(), compiled, cache=True, recompute=True)
+    torch._dynamo.reset()
     dref = train(build(dense=True), compiled)
     torch._dynamo.reset()
     dstk = train(build(dense=True), compiled, stacked=True)
     print(f"compiled={compiled}: count_sort identical={same(ref, cs)}  fused_grad identical={same(ref, fg)}  "
           f"muon_stacked identical={same(ref, stk)}  all_three identical={same(ref, all3)}  "
-          f"dense_stacked identical={same(dref, dstk)}  loss {ref[0][-1]:.6f}")
+          f"dense_stacked identical={same(dref, dstk)}  recompute_act identical={same(ref, ract)}  "
+          f"pin_recompute_act identical={same(pin, pin_ract)}  loss {ref[0][-1]:.6f}")

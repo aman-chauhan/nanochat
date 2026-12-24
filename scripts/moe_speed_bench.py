@@ -103,7 +103,7 @@ def model_shape(depth):
 
 def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off", rep=0, device_batch_size=None,
            deterministic=False, tokens_per_step=None, kv_heads=None, count_sort=False, fused_grad=False, compile_mode="default",
-           muon_stacked=False, mem_budget=None):
+           muon_stacked=False, mem_budget=None, recompute_act=False):
     """One training configuration for a worker. fp8: "none", "all" (base_train --fp8), or a comma list of
     FP8_SCOPES to convert only those Linear layers. rep numbers repeat processes. tokens_per_step sets the
     micro-steps (accum); by default it is ACCUM micro-steps of the device batch."""
@@ -119,7 +119,8 @@ def config(variant="exact", depth=16, fp8="none", fp8_experts=False, cache="off"
     return dict(variant=variant, depth=depth, fp8=fp8, fp8_experts=fp8_experts, cache=cache, rep=rep,
                 device_batch_size=dbs, warmup=d["warmup"], timed=d["timed"], deterministic=deterministic,
                 accum=tokens // micro, kv_heads=kv, count_sort=count_sort, fused_grad=fused_grad, compile_mode=compile_mode,
-                muon_stacked=muon_stacked, **({} if mem_budget is None else dict(mem_budget=mem_budget)))
+                muon_stacked=muon_stacked, **({} if mem_budget is None else dict(mem_budget=mem_budget)),
+                **(dict(recompute_act=True) if recompute_act else {}))
 
 
 def config_tag(c):
@@ -151,6 +152,8 @@ def config_tag(c):
         parts.append("cg")
     if c.get("mem_budget") is not None:
         parts.append(f"mb{c['mem_budget']:g}")
+    if c.get("recompute_act"):
+        parts.append("ract")
     if c.get("deterministic"):
         parts.append("det")
     if c["rep"]:
@@ -814,6 +817,8 @@ def build_training(c):
     if c.get("mem_budget") is not None: # the compiler saves at most this share of its default activations, recomputing the rest
         import torch._functorch.config as functorch_config
         functorch_config.activation_memory_budget = c["mem_budget"]
+    import nanochat.moe as moe_module
+    moe_module.RECOMPUTE_ACT = c.get("recompute_act", False) # the experts' relu^2 recomputed in backward (--moe-recompute-act)
     tokenizer = get_tokenizer()
     variant, cache, device_batch_size = c["variant"], c["cache"], c["device_batch_size"]
     moe = {} if variant == "dense" else dict(num_experts=8, top_k=1)
@@ -1469,12 +1474,15 @@ DETERMINISM_CANDIDATES = [("exact", "off"), ("fused", "off"), ("exact", "compile
     + [("stack", "compiled"), ("port", "compiled"), ("port-exact", "compiled")] # port: the stack as ported into moe.py (--moe-fast)
 PIN_KW = dict(count_sort=True, fused_grad=True) # the Step 4 pin: port-exact + count sort + fused grad, compiled weight cache
 DETERMINISM_CANDIDATES += [("port-exact", "compiled", PIN_KW)]
+# micro-batch 16 at depth 24: the pin with its relu^2 recomputed, or with the compiler's memory budget
+DETERMINISM_CANDIDATES += [("port-exact", "compiled", dict(PIN_KW, recompute_act=True)), ("port-exact", "compiled", dict(PIN_KW, mem_budget=0.9))]
 
 
 def candidate_label(v, cache, kw=None):
     kw = kw or {}
     return v + ("" if cache == "off" else f"_cache-{cache}") + ("_count" if kw.get("count_sort") else "") \
-        + ("_fgrad" if kw.get("fused_grad") else "")
+        + ("_fgrad" if kw.get("fused_grad") else "") + (f"_mb{kw['mem_budget']:g}" if kw.get("mem_budget") is not None else "") \
+        + ("_ract" if kw.get("recompute_act") else "")
 
 
 def candidates():
@@ -1649,8 +1657,12 @@ def run_pin_part(args, sh):
 
 
 def mem_budget_items(args):
-    """The pin again at each --mem-budgets value (the compiler's activation_memory_budget)."""
-    return tuple(("port-exact", dict(PIN_KW, mem_budget=float(b))) for b in (args.mem_budgets or "").split(",") if b)
+    """The pin again at each --mem-budgets value (the compiler's activation_memory_budget); with --recompute-act, also
+    the pin with the experts' relu^2 recomputed, alone and at each budget."""
+    budgets = [float(b) for b in (getattr(args, "mem_budgets", None) or "").split(",") if b]
+    ract = [dict(recompute_act=True)] if getattr(args, "recompute_act", False) else []
+    return tuple(("port-exact", dict(PIN_KW, **kw)) for kw in [dict(mem_budget=b) for b in budgets] + ract
+                 + [dict(recompute_act=True, mem_budget=b) for r in ract for b in budgets])
 
 
 MEMORY_STEPS = 2 # the second step is the first with the optimizer's state in memory
@@ -1732,6 +1744,7 @@ def main():
     p.add_argument("--tokens-per-step", type=int, default=None, help="tokens per optimizer step (sets the micro-steps); shows in file names")
     p.add_argument("--kv-heads", type=int, default=None, help="GQA: key/value heads (default: one per head, as base_train); shows in file names")
     p.add_argument("--short", action="store_true", help="stack-steps: dense and stack only (BF16)")
+    p.add_argument("--recompute-act", action="store_true", help="pin, memory: also run the pin with the experts' relu^2 recomputed in backward (--moe-recompute-act), alone and at each --mem-budgets value")
     p.add_argument("--mem-budgets", type=str, default=None, help="pin, memory: also run the pin at each of these activation memory budgets, e.g. 0.9,0.8")
     p.add_argument("--candidates", type=str, default=None, help="determinism: comma list of labels to test, e.g. stack_cache-compiled")
     p.add_argument("--smoke", action="store_true", help="tiny shapes on CPU: verify and layer timing only")

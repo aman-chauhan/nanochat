@@ -50,6 +50,7 @@ parser.add_argument("--fp8", action="store_true", help="enable FP8 training (req
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
 parser.add_argument("--muon-stacked", action="store_true", help="Muon groups keep their params and grads in one stacked tensor each, so the optimizer step stacks and copies nothing. Bit-identical. See nanochat/optim.py")
 parser.add_argument("--fused-grad", action="store_true", help="with --cache-weights: routed experts' weight gradients go straight into an fp32 buffer (one kernel per micro-step instead of a cast and an add). Bit-identical. See nanochat/weight_cache.py")
+parser.add_argument("--activation-memory-budget", type=float, default=1.0, help="torch.compile: share of its default saved activations to keep; below 1.0 it recomputes the cheapest of the rest in backward (torch._functorch.config.activation_memory_budget). Same math, less memory")
 parser.add_argument("--compile-mode", type=str, default="default", choices=["default", "reduce-overhead"], help="torch.compile mode for the model; reduce-overhead uses CUDA graphs")
 parser.add_argument("--cache-weights", type=str, default="off", choices=["off", "eager", "compiled"], help="convert weights (bf16 casts, FP8 quantization) once per optimizer step instead of every micro-step. Bit-identical when the refresh is compiled like the model; eager refresh is BF16-only. See nanochat/weight_cache.py")
 # Model architecture
@@ -95,6 +96,7 @@ parser.add_argument("--expert-momentum-scale", type=float, default=1.0, help="Mo
 parser.add_argument("--moe-variant", type=str, default="", help="MoE: Step 4a Stage 2c code variant, registered in nanochat/moe.py VARIANTS ('' = the pin's code path)")
 parser.add_argument("--moe-variant-args", type=str, default="{}", help="MoE: JSON object of the variant's arguments")
 parser.add_argument("--moe-no-router-shared", action="store_true", help="with --moe-fast: keep the router's own matmul instead of merging it into the shared expert's (the stack's one change that rounds differently)")
+parser.add_argument("--moe-recompute-act", action="store_true", help="MoE: recompute the experts' relu^2 in backward instead of saving it (selective activation checkpointing). Same values, less memory. See nanochat/moe.py")
 parser.add_argument("--moe-count-sort", action="store_true", help="MoE: dispatch by counting sort (one-hot cumsum) instead of argsort + histc. Bit-identical")
 parser.add_argument("--moe-fast", action="store_true", help="MoE: the Step 4 speed stack (fused combine, top-1 by argmax, router logits in the shared expert's matmul). Same model; outputs equal up to rounding. See nanochat/moe.py")
 parser.add_argument("--moe-diag-out", type=str, default="", help="MoE: write diagnostics (probe at each eval, gradients, final) to this JSONL file ('' = off)")
@@ -320,6 +322,11 @@ torch._dynamo.config.capture_scalar_outputs = True
 # PyTorch's default limit, and exceeding it is an error. Leave some headroom.
 torch._dynamo.config.recompile_limit = 16
 assert not args.fused_grad or args.cache_weights != "off", "--fused-grad needs --cache-weights"
+if args.activation_memory_budget != 1.0:
+    import torch._functorch.config
+    torch._functorch.config.activation_memory_budget = args.activation_memory_budget
+import nanochat.moe as moe_module
+moe_module.RECOMPUTE_ACT = args.moe_recompute_act
 model = torch.compile(model, dynamic=False, mode=None if args.compile_mode == "default" else args.compile_mode) # the inputs to model will never change shape so dynamic=False is safe
 
 # -----------------------------------------------------------------------------

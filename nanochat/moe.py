@@ -218,6 +218,27 @@ def relu2(h):
     return F.relu(h).square()
 
 
+# Step 4: recompute the experts' activation in backward instead of saving it. base_train sets this (--moe-recompute-act)
+RECOMPUTE_ACT = False
+
+
+def _save_matmuls_only():
+    from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
+    matmuls = (torch.ops.aten.mm.default, torch.ops.aten._grouped_mm.default)
+    return create_selective_checkpoint_contexts(
+        lambda ctx, op, *args, **kwargs: CheckpointPolicy.MUST_SAVE if op in matmuls else CheckpointPolicy.PREFER_RECOMPUTE)
+
+
+def expert_mlp(fn, *args):
+    """fn(*args), an expert MLP. With RECOMPUTE_ACT it runs under selective activation checkpointing: the matmuls'
+    outputs are saved and the rest, the activation, is recomputed in backward from them. Compiled, the activation's
+    input and output are both saved otherwise, so this frees one (rows, hidden) tensor per expert MLP. The same ops
+    run again on the same inputs, so the values are the same."""
+    if not (RECOMPUTE_ACT and torch.is_grad_enabled()):
+        return fn(*args)
+    return torch.utils.checkpoint.checkpoint(fn, *args, use_reentrant=False, context_fn=_save_matmuls_only)
+
+
 # >>> protected: run_experts
 def run_experts_grouped_mm(w_up, w_down, x, num_tokens_per_expert, act=relu2):
     """All experts in one kernel per projection via torch._grouped_mm.
@@ -282,9 +303,9 @@ class ExpertGroup(nn.Module):
         # hoisted so nanochat/weight_cache.py can serve them once per step when its cache is on.
         if x.is_cuda:
             w_up, w_down = cast(self, "w_up", torch.bfloat16), cast(self, "w_down", torch.bfloat16)
-            return run_experts_grouped_mm(w_up, w_down, x, num_tokens_per_expert, self.act)
+            return expert_mlp(lambda w1, w2, x, n: run_experts_grouped_mm(w1, w2, x, n, self.act), w_up, w_down, x, num_tokens_per_expert)
         w_up, w_down = cast(self, "w_up", x.dtype), cast(self, "w_down", x.dtype)
-        return run_experts_for_loop(w_up, w_down, x, num_tokens_per_expert, self.act)
+        return expert_mlp(lambda w1, w2, x, n: run_experts_for_loop(w1, w2, x, n, self.act), w_up, w_down, x, num_tokens_per_expert)
     # <<< protected
 
 
@@ -302,6 +323,10 @@ class SharedExpert(nn.Module):
 
     # >>> protected: SharedExpert.forward
     def forward(self, x):
+        if RECOMPUTE_ACT and not (_is_fp8(self.w_up) or _is_fp8(self.w_down)):
+            # the weight casts stay outside expert_mlp's recomputation (with the weight cache, served once per step)
+            w_up, w_down = cast(self.w_up, "weight", x.dtype), cast(self.w_down, "weight", x.dtype)
+            return expert_mlp(lambda w1, w2, x: F.linear(self.act(F.linear(x, w1)), w2), w_up, w_down, x)
         h = self.act(self.w_up(x))
         return self.w_down(h)
     # <<< protected
