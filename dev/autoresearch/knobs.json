@@ -1,12 +1,12 @@
 {
     "expert_init_scale": 1.0,
     "expert_wd_mult": 2.0,
-    "router_logit_scale": 0.5,
     "moe_balance_final_frac": 0.1,
     "moe_variant": "relu_p",
     "moe_variant_args": {
+        "relu_impl": "mul",
         "relu_p": 2.5,
-        "relu_where": "routed",
-        "relu_impl": "mul"
-    }
+        "relu_where": "routed"
+    },
+    "router_logit_scale": 0.5
 }
