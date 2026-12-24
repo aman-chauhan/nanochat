@@ -1,6 +1,5 @@
 {
     "expert_init_scale": 1.0,
-    "expert_wd_mult": 2.0,
-    "moe_balance_final_frac": 0.1,
-    "router_logit_scale": 0.35
+    "router_init_scale": 0.5,
+    "router_logit_scale": 0.5
 }
