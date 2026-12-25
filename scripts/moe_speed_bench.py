@@ -59,6 +59,7 @@ Writes run_records/moe_speed/*.json and prints a summary.
 import os
 import pickle
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True") # same as base_train
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True") # the name torch 2.9.1 honours, as base_train
 import argparse
 import gzip
 import hashlib
