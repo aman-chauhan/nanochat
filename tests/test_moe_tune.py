@@ -37,6 +37,17 @@ def tiny(moe=True, **extra):
 
 
 def golden_run(moe, diag_path=None, **opt):
+    # The golden values are CPU fp32. With a GPU visible, COMPUTE_DTYPE auto-detects bf16 (nanochat/common.py), which
+    # would also put these CPU models in bf16: run them in fp32, as on a machine without a GPU.
+    import contextlib, unittest.mock
+    import nanochat.common, nanochat.gpt, nanochat.optim, nanochat.fp8
+    with contextlib.ExitStack() as stack:
+        for module in (nanochat.common, nanochat.gpt, nanochat.optim, nanochat.fp8):
+            stack.enter_context(unittest.mock.patch.object(module, "COMPUTE_DTYPE", torch.float32))
+        return _golden_run(moe, diag_path, **opt)
+
+
+def _golden_run(moe, diag_path=None, **opt):
     torch._dynamo.reset() # earlier tests in the same process can exhaust the recompile limit, and eager rounds differently
     m = tiny(moe)
     optimizer = m.setup_optimizer(**opt)

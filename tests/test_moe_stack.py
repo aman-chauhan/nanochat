@@ -161,6 +161,9 @@ def test_dist_muon_stacked_storage_is_bit_identical(backend, monkeypatch):
         # compile the GPU kernels in this process: the compiler's worker processes inherit conftest's
         # CUDA_VISIBLE_DEVICES="" and find no GPU
         monkeypatch.setattr(torch._inductor.config, "compile_threads", 1)
+    # earlier tests in the same process (the speed bench's build_training) can exhaust the recompile limit of the
+    # optimizer's compiled steps
+    torch._dynamo.reset()
     dist.init_process_group(backend, rank=0, world_size=1)
     try:
         try:
