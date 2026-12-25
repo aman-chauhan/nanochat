@@ -8,7 +8,7 @@ Contents: Status, Setup, Results, Open items and known limits, History, Speed st
 
 | | |
 |---|---|
-| Current step | **Step 4 pin work (one GPU), from 19:20, 2026-12-24:** the pin's settings (user agreed with FINAL.md). Session 1 done 19:30 (micro-batch 16 at depth 24 needs about 6-7 GiB more; heldout_eval works). Session 2 done 19:43 (micro-batch 16 fits with an activation memory budget). Session 3 (timing) done 20:52. Session 4 done 21:42 (the pin qualifies under C2 at depths 16 and 24). Micro-batch 16 options at `f5ceb61`; 5a done (the recompute alone runs out of memory; the budget fits). 5b done 22:25: the budget fails the rounding check (C2). 5c stopped. Expandable segments were never on (torch 2.9.1 reads only `PYTORCH_CUDA_ALLOC_CONF`); with them the recompute fits at micro-batch 16 (session 7). Session 8 done 00:59 (micro-batch 16 with the recompute, -4.0%, qualifies). Allocator fix `659a84b`; base_train smoke run at depth 24 micro-batch 16 fits (72.73 GiB). GPU idle. 4b/4c commands and prices drafted (`run_records/step4_draft.md`), with the user for review; agreed so far: full CORE every 2,000 steps and at the end; the 8-GPU pod attaches this volume (no data copy). Step 4a done 17:39 (`FINAL.md`; $226.73 over 121 trials; neither depth-16 run confirmed). 4b/4c on 8 H100s after the pin. Step 3 closed ($70.68) |
+| Current step | **Step 4 pin work (one GPU), from 19:20, 2026-12-24:** the pin's settings (user agreed with FINAL.md). Session 1 done 19:30 (micro-batch 16 at depth 24 needs about 6-7 GiB more; heldout_eval works). Session 2 done 19:43 (micro-batch 16 fits with an activation memory budget). Session 3 (timing) done 20:52. Session 4 done 21:42 (the pin qualifies under C2 at depths 16 and 24). Micro-batch 16 options at `f5ceb61`; 5a done (the recompute alone runs out of memory; the budget fits). 5b done 22:25: the budget fails the rounding check (C2). 5c stopped. Expandable segments were never on (torch 2.9.1 reads only `PYTORCH_CUDA_ALLOC_CONF`); with them the recompute fits at micro-batch 16 (session 7). Session 8 done 00:59 (micro-batch 16 with the recompute, -4.0%, qualifies). Allocator fix `659a84b`; base_train smoke run at depth 24 micro-batch 16 fits (72.73 GiB). 4b/4c commands agreed 2026-12-25 (PROPOSAL updated). Full test suite at `659a84b` running since 04:38 (GPU hidden, then visible), then tag `step4-pin`. Next: 4b on the 8-GPU pod. Step 4a done 17:39 (`FINAL.md`; $226.73 over 121 trials; neither depth-16 run confirmed). 4b/4c on 8 H100s after the pin. Step 3 closed ($70.68) |
 | Code commit | `997dc75` for Step 3 (adds `--moe-layers`; default unchanged). Steps 1-2 and the repeats ran on `e451268`. Step 4a: `moe-tune` from `8fd932c`; stop raised in `1cba9ce`; Stage 2c scaffold and stop $230 in `50815e2` (tag `step4a-2c-base`); Stage 2 cap 20, Stage 2c 40 on the whole MoE layer in `c6f9d52` (tag `step4a-2c-base2`); equal-time keep rule and `moe.py` seams in `f003824` (tag `step4a-2c-base3`); stop $250 in `3796182` (tag `step4a-2c-base4`); tests pass with or without a GPU in `bd73e92` (tag `step4a-2c-base5`); Stage 2 equal-step keep rule in `8866616` (tag `step4a-2c-base6`, on top of `s2_g1`); stop $265, Stage 2c to $230 in `518c874` (tag `step4a-2c-base7`, on top of `3b9e9ff`); Stage 3 code-variant cap 3 in `f48fc7b` (tag `step4a-2c-base8`, on top of `a4433bf`) (MoE-only settings, defaults reproduce the pin), in its own worktree; this checkout stays on `997dc75` |
 | Approved | Steps 0-2 plus D1T, cap $265 (done). M4b, LTb and M4b's expert check, about $74, plus about $2 for the M4b checkpoint check; stop and ask if heading past $80. Rounding check, $2 (done). Speed bench session B, about $14; stop and ask if heading past $18 (done, $11.15). Step 3 (MID8, LAST8), about $71; stop and ask if heading past $80 (done, $70.68; closed, no third run). LAST8 checkpoint probe, about $0.50. Speed session C, about $9; stop and ask if heading past $12 (done, $7.29). Speed session E (Muon stacked storage, during Step 4a pause 2, 2026-12-23), about $4.50 (done, $4.03). LAST8 layer-15 token check, $0.50 (done, $0.03). Step 4 (2026-12-21): 4a MoE tuning, about $150, stop at $170 (enforced by the runner), stop raised to $210, then to $230 with Stage 2c (controlled `moe.py` variants, at most 12 trials), both on 2026-12-22; Stage 2 capped at 20 and Stage 2c raised to 40 and widened to the MoE layer's activation, normalization and init, no review step, paper reading in Stage 1 only, equal-time keep rule (2026-12-22, same $230 stop); stop $250 for the 12 Stage 1 reruns (2026-12-22); Stage 2c extended to its ideas' end, 40 trials or $230, and stop $265 (2026-12-23); the speed stack adopted for Step 4, merged after 4a; 4b and 4c not yet priced |
 | GPU-hours used | Steps 0-2: ~46.5 ($204 of the $265 cap). Speed study: 9.42 ($41.36; session C 1.66, $7.29; GQA probe 0.32, $1.41; session D 2.99, $13.13; session E 0.92, $4.03). M4b and its expert check 8.56, LTb 8.25, M4b checkpoint check 0.08: 16.89 ($74.13 of about $76). Step 3: middle-8 check and its expert check 0.09, MID8 and its expert check 8.02, LAST8 and its expert check 7.99: 16.10 ($70.68 of about $71). LAST8 checkpoint probe 0.08 ($0.33 of about $0.50). LAST8 layer-15 token check 0.01 ($0.03). Step 4a: paused 03:05 after 3 of 12 reruns, runner's spend $89.73 after 52 trials; second pause for tests on CPU and GPU and Muon stacked storage (user); stop $250 |
@@ -1606,6 +1606,36 @@ Top 30 tokens per group (share of group / share of all tokens / share of that to
 - **Smoke run** (`run_pin_smoke.sh`, 01:51-01:56, about $0.35, log `logs/pin_smoke.log`): `base_train` at depth 24, MoE on all layers (8 experts, top-1), micro-batch 16, 524,288 tokens (accumulation 16), `--moe-fast --moe-no-router-shared --moe-count-sort --cache-weights=compiled --fused-grad --moe-recompute-act`, 20 steps: **peak memory 74,476.71 MiB (72.73 GiB, the bench's figure)**; steps 1-19 at 5,546-5,657 ms (the bench: 5,629.1); loss 10.398 to 7.148; load imbalance 0.2031 at step 0. Its checkpoint (`smoke_d24`, 22 GB) was deleted.
 - Pin-work GPU, sessions 1-8 and the smoke run: about 3.9 GPU-h, about $16.75.
 - **Next:** freeze the pin; write and price the 4b and 4c commands.
+
+### 2026-12-25 04:38: Step 4b and 4c set (user); full test suite at the pin started
+
+- **Agreed with the user:**
+  - MoE runs exactly ratio 8. That is 5,570 steps of 1,048,576 tokens, the automatic batch at depth 24, double the bench's 524,288.
+  - Dense is lengthened to MoE's training time, as DT was in Step 2: `D24_STEPS` = M24's training time / 4b's dense ms per step + 11, about 6,300.
+  - Full CORE (every example) every 2,000 steps and at the end.
+  - The 8-GPU pod attaches this volume, so no setup.
+  - Timing noise:
+    - both runs on the same pod, back to back, with nothing else running;
+    - GPU clocks, temperature and power logged every 30 s;
+    - report and ask if D24's training time is more than 5% off M24's.
+- **Pin:**
+  - `step4-partb` at `659a84b`, tagged `step4-pin` after the full suite passes.
+  - MoE in all 24 layers, with port-exact, count sort, fused grad, the compiled cache and `--moe-recompute-act`.
+  - Dense: the compiled cache.
+  - Both: micro-batch 16, no tuned settings.
+- **Commands:** PROPOSAL Step 4 and Appendix A.
+  - 4b:
+    - dense, 300 steps (gives `t_dense`);
+    - MoE, 120 steps, then resumed from step 100;
+    - one full CORE on 8 GPUs;
+    - heldout_eval.
+- **Estimates:** scaled from the one-GPU bench, not measured on 8 GPUs.
+  - Dense about 1.30 s per step, MoE about 1.47 s.
+  - 4c about 6.8 h on 8 GPUs, about $238 (range $205-280); 4b about $35.
+  - The rate is assumed at 8 x $4.39 per hour.
+  - Full CORE per evaluation is the largest unknown: about 11-15 min, extrapolated from depth 16.
+- **Not yet run on more than one GPU:** fused grad with the distributed optimizer (the gradients are attached in the step's pre-hook, before the reduce-scatter starts), and 8-rank save and resume.
+- **Full test suite at `659a84b`** (`run_records/run_pin_tests.sh`, tmux `pintests`): GPU hidden, then visible. Started 04:38.
 
 ## Speed study
 
